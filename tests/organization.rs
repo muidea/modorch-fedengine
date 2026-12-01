@@ -19,6 +19,7 @@ fn configuration(dir: &common::TestDirectory) -> Config {
     c.duckdb.max_workers = 2;
     c.virtual_databases = vec![VirtualDatabaseConfig {
         name: "fedengine".into(),
+        namespace: None,
         owner: "fedengine".into(),
         connect: vec![],
         allow_connections: true,

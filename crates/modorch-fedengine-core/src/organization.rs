@@ -48,6 +48,8 @@ pub struct SourceConnection {
     pub instance: DatabaseInstance,
     pub secret_ref: String,
     #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
     pub database: Option<String>,
     #[serde(default)]
     pub bootstrap_database: Option<String>,
@@ -55,6 +57,13 @@ pub struct SourceConnection {
 impl SourceConnection {
     pub fn validate(&self) -> Result<()> {
         self.instance.validate()?;
+        if let Some(ns) = &self.namespace
+            && (!valid_tenant_namespace(ns) || !valid_namespace_secret_ref(ns, &self.secret_ref))
+        {
+            return Err(EngineError::config(
+                "invalid tenant source connection namespace or secret reference",
+            ));
+        }
         if !identifier(&self.id.0)
             || self.id.0.len() > 96
             || !valid_secret_ref(&self.secret_ref)

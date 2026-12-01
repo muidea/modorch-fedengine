@@ -428,6 +428,7 @@ pub struct MetadataScope {
     pub catalogs: Vec<VisibleCatalog>,
     pub virtual_database: Option<modorch_fedengine_core::VirtualDatabase>,
     pub databases: Vec<modorch_fedengine_core::VirtualDatabase>,
+    pub visible_roles: Option<Vec<String>>,
 }
 pub enum RuntimeReply {
     Prepared(PreparedDescriptor),
@@ -568,12 +569,25 @@ pub trait ManagementStore: Send + Sync {
         &self,
         mutation: VirtualDatabaseMutation,
         key: String,
-        users: std::collections::BTreeSet<String>,
+        expected_namespace: Option<String>,
+        static_users: std::collections::BTreeSet<String>,
         ownership: Box<dyn Send>,
     ) -> Result<VirtualDatabaseReceipt> {
-        let _ = (mutation, key, users, ownership);
+        let _ = (mutation, key, expected_namespace, static_users, ownership);
         Err(EngineError::unsupported(
             "virtual database writer is unavailable",
+        ))
+    }
+    /// Caller transfers the instance barrier and service leases to the actual writer task.
+    async fn tenant_principal_mutation(
+        &self,
+        mutation: TenantPrincipalMutation,
+        static_users: std::collections::BTreeSet<String>,
+        ownership: Box<dyn Send>,
+    ) -> Result<TenantPrincipalReceipt> {
+        let _ = (mutation, static_users, ownership);
+        Err(EngineError::unsupported(
+            "tenant principal writer is unavailable",
         ))
     }
     /// Small effective heads only; never loads the object payloads of unrelated catalogs.
@@ -610,12 +624,14 @@ pub trait ManagementStore: Send + Sync {
 pub struct CatalogHeads {
     pub sources: Vec<CatalogHeader>,
     pub databases: Vec<modorch_fedengine_core::VirtualDatabase>,
+    pub principals: Vec<modorch_fedengine_core::TenantPrincipal>,
 }
 impl From<Vec<CatalogHeader>> for CatalogHeads {
     fn from(sources: Vec<CatalogHeader>) -> Self {
         Self {
             sources,
             databases: vec![],
+            principals: vec![],
         }
     }
 }
@@ -674,8 +690,8 @@ pub struct RuntimeControl {
 pub enum ControlAction {
     /// Short live mount mutation after isolated preparation; no metadata scan.
     Mount {
-        previous: Option<modorch_fedengine_core::SourceRevision>,
-        next: Option<modorch_fedengine_core::SourceRevision>,
+        previous: Option<Box<modorch_fedengine_core::SourceRevision>>,
+        next: Option<Box<modorch_fedengine_core::SourceRevision>>,
     },
     ClearCache(modorch_fedengine_core::SourceRevision),
 }
@@ -753,6 +769,23 @@ pub struct VirtualDatabaseReceipt {
     pub revision: u64,
     pub deleted: bool,
 }
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TenantPrincipalMutation {
+    Upsert {
+        principal: modorch_fedengine_core::TenantPrincipal,
+    },
+    Delete {
+        namespace: String,
+        name: String,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TenantPrincipalReceipt {
+    pub name: String,
+    pub namespace: String,
+    pub deleted: bool,
+}
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DiscoveryJob {
     pub id: String,
@@ -767,30 +800,59 @@ pub enum DiscoveryRequest {
         id: String,
         issued_at: i64,
         connection: modorch_fedengine_core::SourceConnection,
+        namespace: Option<String>,
     },
-    Get(String),
-    Cancel(String),
+    Get {
+        id: String,
+        namespace: Option<String>,
+    },
+    Cancel {
+        id: String,
+        namespace: Option<String>,
+    },
 }
 #[derive(Clone, serde::Serialize)]
 pub enum ManagementRequest {
     Discovery(DiscoveryRequest),
-    VirtualDatabases,
-    VirtualDatabase(String),
+    VirtualDatabases {
+        namespace: Option<String>,
+    },
+    VirtualDatabase {
+        name: String,
+        namespace: Option<String>,
+    },
     MutateVirtualDatabase {
         mutation: VirtualDatabaseMutation,
         idempotency_key: String,
+        namespace: Option<String>,
+    },
+    TenantPrincipals {
+        namespace: Option<String>,
+    },
+    MutateTenantPrincipal {
+        mutation: TenantPrincipalMutation,
     },
     Submit {
         action: modorch_fedengine_core::ManagementAction,
         idempotency_key: String,
+        namespace: Option<String>,
     },
-    List,
-    Get(DataSourceId),
-    Operation(String),
+    List {
+        namespace: Option<String>,
+    },
+    Get {
+        id: DataSourceId,
+        namespace: Option<String>,
+    },
+    Operation {
+        id: String,
+        namespace: Option<String>,
+    },
     Operations {
         offset: usize,
         limit: usize,
         search: String,
+        namespace: Option<String>,
     },
     Catalog {
         object: Option<String>,
@@ -800,6 +862,7 @@ pub enum ManagementRequest {
         object_type: Option<String>,
         offset: usize,
         limit: usize,
+        namespace: Option<String>,
     },
     /// Trusted notification after confirmed DDL; never exposed as an HTTP action.
     DdlInvalidated(DataSourceId),
@@ -839,6 +902,8 @@ pub enum ManagementReply {
     VirtualDatabases(Vec<modorch_fedengine_core::VirtualDatabase>),
     VirtualDatabase(modorch_fedengine_core::VirtualDatabase),
     VirtualDatabaseReceipt(VirtualDatabaseReceipt),
+    TenantPrincipals(Vec<modorch_fedengine_core::TenantPrincipal>),
+    TenantPrincipalReceipt(TenantPrincipalReceipt),
     Sources(Vec<SourceView>),
     Source(Box<SourceView>),
     Operation(modorch_fedengine_core::ManagementOperation),

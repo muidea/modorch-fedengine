@@ -180,7 +180,8 @@ impl ManagementStore for DuckdbStore {
         &self,
         mutation: VirtualDatabaseMutation,
         key: String,
-        users: std::collections::BTreeSet<String>,
+        expected_namespace: Option<String>,
+        static_users: std::collections::BTreeSet<String>,
         ownership: Box<dyn Send>,
     ) -> Result<VirtualDatabaseReceipt> {
         // Keep lock order instance barrier -> writer -> transaction. Cancellation of the
@@ -203,7 +204,43 @@ impl ManagementStore for DuckdbStore {
                     .try_clone()
                     .map_err(engine_error)
                     .map_err(fw)?;
-                let result = crate::virtuals::mutate(&conn, mutation, key, users);
+                let result =
+                    crate::virtuals::mutate(&conn, mutation, key, expected_namespace, static_users);
+                if result.is_ok() {
+                    views.lock().unwrap().heads = Some(read_headers(&conn).map_err(fw)?);
+                }
+                Ok(result)
+            })
+            .map_err(framework_error)?
+            .wait_finished()
+            .await
+            .map_err(framework_error)?
+    }
+    async fn tenant_principal_mutation(
+        &self,
+        mutation: TenantPrincipalMutation,
+        static_users: std::collections::BTreeSet<String>,
+        ownership: Box<dyn Send>,
+    ) -> Result<TenantPrincipalReceipt> {
+        let permit = self.writer.clone().try_lock_owned().map_err(|_| {
+            EngineError::new(
+                "55P03",
+                "metadata publication is preparing; retry tenant principal mutation",
+            )
+        })?;
+        let root = self.root.clone();
+        let views = self.views.clone();
+        self.tasks
+            .spawn_blocking_io(move |_| {
+                let _ownership = ownership;
+                let _writer = permit;
+                let conn = root
+                    .lock()
+                    .unwrap()
+                    .try_clone()
+                    .map_err(engine_error)
+                    .map_err(fw)?;
+                let result = mutate_tenant_principal(&conn, mutation, &static_users);
                 if result.is_ok() {
                     views.lock().unwrap().heads = Some(read_headers(&conn).map_err(fw)?);
                 }
@@ -386,7 +423,124 @@ fn effective_heads(conn: &Connection) -> Result<CatalogHeads> {
     Ok(CatalogHeads {
         sources: out,
         databases: crate::virtuals::read(conn)?,
+        principals: read_tenant_principals(conn)?,
     })
+}
+
+pub(super) fn read_tenant_principals(conn: &Connection) -> Result<Vec<TenantPrincipal>> {
+    let mut stmt = conn
+        .prepare("SELECT payload FROM _fedengine.tenant_principals ORDER BY name")
+        .map_err(engine_error)?;
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .map_err(engine_error)?
+        .map(|r| serde_json::from_str(&r.map_err(engine_error)?).map_err(|_| storage_error()))
+        .collect()
+}
+
+pub(super) fn mutate_tenant_principal(
+    conn: &Connection,
+    mutation: TenantPrincipalMutation,
+    static_users: &BTreeSet<String>,
+) -> Result<TenantPrincipalReceipt> {
+    conn.execute_batch("BEGIN TRANSACTION")
+        .map_err(engine_error)?;
+    let result = (|| {
+        let receipt = match mutation {
+            TenantPrincipalMutation::Upsert { principal } => {
+                principal.validate()?;
+                if static_users.contains(&principal.name) {
+                    return Err(EngineError::new(
+                        "40001",
+                        "principal name collides with configured static user",
+                    ));
+                }
+                let existing: Option<String> = conn
+                    .query_row(
+                        "SELECT payload FROM _fedengine.tenant_principals WHERE name=?",
+                        [&principal.name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(engine_error)?;
+                if let Some(raw) = existing {
+                    let prev: TenantPrincipal =
+                        serde_json::from_str(&raw).map_err(|_| storage_error())?;
+                    if prev.namespace != principal.namespace {
+                        return Err(EngineError::new(
+                            "40001",
+                            "principal belongs to another namespace",
+                        ));
+                    }
+                }
+                let payload = json(&principal)?;
+                conn.execute(
+                    "INSERT INTO _fedengine.tenant_principals VALUES (?,?) ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
+                    params![principal.name, payload],
+                )
+                .map_err(engine_error)?;
+                TenantPrincipalReceipt {
+                    name: principal.name,
+                    namespace: principal.namespace,
+                    deleted: false,
+                }
+            }
+            TenantPrincipalMutation::Delete { namespace, name } => {
+                if !valid_tenant_namespace(&namespace) || !identifier(&name) {
+                    return Err(EngineError::config("invalid tenant principal target"));
+                }
+                let existing: Option<String> = conn
+                    .query_row(
+                        "SELECT payload FROM _fedengine.tenant_principals WHERE name=?",
+                        [&name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(engine_error)?;
+                let raw = existing
+                    .ok_or_else(|| EngineError::new("42704", "principal does not exist"))?;
+                let prev: TenantPrincipal =
+                    serde_json::from_str(&raw).map_err(|_| storage_error())?;
+                if prev.namespace != namespace {
+                    return Err(EngineError::new("42704", "principal does not exist"));
+                }
+                if crate::virtuals::read(conn)?.iter().any(|db| {
+                    db.config.owner == name || db.config.connect.iter().any(|u| u == &name)
+                }) {
+                    return Err(EngineError::new(
+                        "40001",
+                        "principal is referenced by a virtual database",
+                    ));
+                }
+                conn.execute(
+                    "DELETE FROM _fedengine.tenant_principals WHERE name=?",
+                    [&name],
+                )
+                .map_err(engine_error)?;
+                TenantPrincipalReceipt {
+                    name,
+                    namespace,
+                    deleted: true,
+                }
+            }
+        };
+        let static_names: Vec<String> = static_users.iter().cloned().collect();
+        let updated = read_tenant_principals(conn)?;
+        crate::projection::sync_roles(conn, &static_names, &updated)?;
+        Ok(receipt)
+    })();
+    match result {
+        Ok(receipt) => match conn.execute_batch("COMMIT").map_err(engine_error) {
+            Ok(()) => Ok(receipt),
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        },
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
 }
 
 fn local_read<T>(conn: &Connection, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -842,6 +996,7 @@ fn validate_state(state: &ManagementState) -> Result<()> {
             if revision.definition.id != source.id
                 || revision.definition.kind != source.kind
                 || revision.definition.catalog_alias != source.catalog_alias
+                || revision.definition.namespace != source.namespace
             {
                 return Err(storage_error());
             }
@@ -880,11 +1035,12 @@ fn validate_state(state: &ManagementState) -> Result<()> {
         }
     }
     for (key, operation) in &state.operations {
+        let Some(source) = state.sources.get(&operation.incarnation) else {
+            return Err(storage_error());
+        };
         if key != &operation.id
-            || state
-                .sources
-                .get(&operation.incarnation)
-                .is_none_or(|s| s.id != *operation.action.id())
+            || source.id != *operation.action.id()
+            || source.namespace != operation.namespace
             || state
                 .revision(&operation.incarnation, operation.target_revision)
                 .is_err()
@@ -1064,10 +1220,18 @@ pub(super) fn initialize(conn: &Connection, config: &Config) -> Result<()> {
         }
         conn.execute_batch("CREATE TABLE IF NOT EXISTS _fedengine.catalog_objects(key VARCHAR PRIMARY KEY,snapshot_id VARCHAR NOT NULL,schema_name VARCHAR NOT NULL,object_name VARCHAR NOT NULL,object_type VARCHAR NOT NULL,native_id VARCHAR,fact_digest VARCHAR NOT NULL,payload BLOB NOT NULL)").map_err(engine_error)?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS _fedengine.ddl_operations(operation_id VARCHAR PRIMARY KEY,source_id VARCHAR NOT NULL,action VARCHAR NOT NULL,target VARCHAR NOT NULL,status VARCHAR NOT NULL,sqlstate VARCHAR NOT NULL,stage VARCHAR NOT NULL,warning_count BIGINT NOT NULL,source_error VARCHAR,created_at VARCHAR NOT NULL,updated_at VARCHAR NOT NULL)").map_err(engine_error)?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS _fedengine.tenant_principals(name VARCHAR PRIMARY KEY,payload VARCHAR NOT NULL)").map_err(engine_error)?;
+        let principals = read_tenant_principals(conn)?;
+        for principal in &principals {
+            principal.validate()?;
+            if config.users.iter().any(|u| u.name == principal.name) {
+                return Err(storage_error());
+            }
+        }
         crate::identity::initialize(conn)?;
         crate::projection::initialize(conn)?;
-        crate::projection::initialize_roles(conn, &config.users)?;
-        crate::virtuals::initialize(conn, config)?;
+        crate::projection::initialize_roles(conn, &config.users, &principals)?;
+        crate::virtuals::initialize(conn, config, &principals)?;
         if version == 0 {
             conn.execute(
                 "INSERT INTO _fedengine.schema_migrations VALUES (7, ?)",
@@ -1123,6 +1287,7 @@ pub(super) fn initialize(conn: &Connection, config: &Config) -> Result<()> {
                         incarnation,
                         kind: definition.kind,
                         catalog_alias: definition.catalog_alias.clone(),
+                        namespace: definition.namespace.clone(),
                         desired_revision: 1,
                         applied_revision: None,
                         desired_enabled: definition.enabled,
@@ -1239,6 +1404,7 @@ mod tests {
             id: DataSourceId("source".into()),
             kind: DataSourceKind::Postgres,
             catalog_alias: "source".into(),
+            namespace: None,
             secret_ref: "UNUSED".into(),
             default_schema: "public".into(),
             allowed_schemas: vec!["public".into()],
@@ -1359,6 +1525,7 @@ mod tests {
             id: DataSourceId("must_not_reappear".into()),
             kind: DataSourceKind::Postgres,
             catalog_alias: "pg_test".into(),
+            namespace: None,
             secret_ref: "TEST_DSN".into(),
             default_schema: "public".into(),
             read_only: true,

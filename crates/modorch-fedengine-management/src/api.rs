@@ -248,7 +248,17 @@ async fn dispatch(
         )
             .into_response();
     }
-    if method == Method::GET && uri.path() == "/api/v1/plugins" {
+    let parts: Vec<_> = uri
+        .path()
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (namespace, route) = match parse_api_route(&parts) {
+        Ok(parsed) => parsed,
+        Err(error) => return error_response(error),
+    };
+    if namespace.is_none() && method == Method::GET && route == ["plugins"] {
         return (
             StatusCode::OK,
             axum::Json(json!({
@@ -257,13 +267,17 @@ async fn dispatch(
         )
             .into_response();
     }
-    if uri.path().starts_with("/api/v1/browser/") {
-        return match state.browser.route(&method, &uri, &headers, &body).await {
+    if let ["browser", rest @ ..] = route {
+        return match state
+            .browser
+            .route_in_namespace(&method, &uri, &headers, &body, namespace, rest)
+            .await
+        {
             Ok(value) => (StatusCode::OK, axum::Json(value)).into_response(),
             Err(error) => error_response(error),
         };
     }
-    let (request, writing) = match decode(&method, &uri, &headers, &body) {
+    let (request, writing) = match decode(&method, &uri, &headers, &body, namespace, route) {
         Ok(request) => request,
         Err(error) => return error_response(error),
     };
@@ -329,26 +343,52 @@ fn error_response(error: EngineError) -> Response {
         .into_response()
 }
 use crate::pagination::{CatalogParameters, OperationParameters};
+fn parse_api_route<'a>(parts: &'a [&'a str]) -> Result<(Option<&'a str>, &'a [&'a str])> {
+    if parts.len() < 2 || parts[0] != "api" || parts[1] != "v1" {
+        return Err(EngineError::new("42704", "management route does not exist"));
+    }
+    let rest = &parts[2..];
+    if let ["namespaces", ns, tail @ ..] = rest {
+        if !valid_tenant_namespace(ns) {
+            return Err(EngineError::config("invalid tenant namespace"));
+        }
+        Ok((Some(*ns), tail))
+    } else {
+        Ok((None, rest))
+    }
+}
 fn decode(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
     body: &[u8],
+    namespace: Option<&str>,
+    route: &[&str],
 ) -> Result<(ManagementRequest, bool)> {
-    let parts: Vec<_> = uri
-        .path()
-        .trim_end_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let route = parts.get(2..).unwrap_or_default();
+    let ns_owned = namespace.map(str::to_owned);
     if *method == Method::GET {
         let request = match route {
-            ["discovery", id] => ManagementRequest::Discovery(DiscoveryRequest::Get((*id).into())),
-            ["virtual-databases"] => ManagementRequest::VirtualDatabases,
-            ["virtual-databases", name] => ManagementRequest::VirtualDatabase((*name).into()),
-            ["sources"] => ManagementRequest::List,
-            ["sources", id] => ManagementRequest::Get(DataSourceId((*id).into())),
+            ["discovery", id] => ManagementRequest::Discovery(DiscoveryRequest::Get {
+                id: (*id).into(),
+                namespace: ns_owned,
+            }),
+            ["principals"] => ManagementRequest::TenantPrincipals {
+                namespace: ns_owned,
+            },
+            ["virtual-databases"] => ManagementRequest::VirtualDatabases {
+                namespace: ns_owned,
+            },
+            ["virtual-databases", name] => ManagementRequest::VirtualDatabase {
+                name: (*name).into(),
+                namespace: ns_owned,
+            },
+            ["sources"] => ManagementRequest::List {
+                namespace: ns_owned,
+            },
+            ["sources", id] => ManagementRequest::Get {
+                id: DataSourceId((*id).into()),
+                namespace: ns_owned,
+            },
             ["operations"] => {
                 let query = axum::extract::Query::<OperationParameters>::try_from_uri(uri)
                     .map_err(|_| EngineError::config("invalid operation query parameters"))?
@@ -357,9 +397,13 @@ fn decode(
                     offset: query.offset.unwrap_or(0),
                     limit: query.limit.unwrap_or(10),
                     search: query.search.unwrap_or_default(),
+                    namespace: ns_owned,
                 }
             }
-            ["operations", id] => ManagementRequest::Operation((*id).into()),
+            ["operations", id] => ManagementRequest::Operation {
+                id: (*id).into(),
+                namespace: ns_owned,
+            },
             ["sources", id, "catalog"] => {
                 let query = axum::extract::Query::<CatalogParameters>::try_from_uri(uri)
                     .map_err(|_| EngineError::config("invalid catalog query parameters"))?
@@ -373,6 +417,7 @@ fn decode(
                     object_type: query.object_type,
                     offset: query.offset.unwrap_or(0),
                     limit: query.limit.unwrap_or(100),
+                    namespace: ns_owned,
                 }
             }
             _ => return Err(EngineError::new("42704", "management route does not exist")),
@@ -388,13 +433,24 @@ fn decode(
                 issued_at: i64,
                 connection: SourceConnection,
             }
-            let start: Start = serde_json::from_slice(body)
+            let mut start: Start = serde_json::from_slice(body)
                 .map_err(|_| EngineError::config("invalid instance discovery request"))?;
+            if let Some(ns) = namespace {
+                if let Some(conn_ns) = &start.connection.namespace
+                    && conn_ns != ns
+                {
+                    return Err(EngineError::config(
+                        "discovery connection namespace does not match tenant route",
+                    ));
+                }
+                start.connection.namespace = Some(ns.to_owned());
+            }
             return Ok((
                 ManagementRequest::Discovery(DiscoveryRequest::Start {
                     id: (*id).into(),
                     issued_at: start.issued_at,
                     connection: start.connection,
+                    namespace: ns_owned,
                 }),
                 true,
             ));
@@ -404,9 +460,54 @@ fn decode(
         && method == Method::POST
     {
         return Ok((
-            ManagementRequest::Discovery(DiscoveryRequest::Cancel((*id).into())),
+            ManagementRequest::Discovery(DiscoveryRequest::Cancel {
+                id: (*id).into(),
+                namespace: ns_owned,
+            }),
             true,
         ));
+    }
+    if let (Some(ns), ["principals", name]) = (namespace, route) {
+        if *method == Method::PUT {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct PrincipalBody {
+                password_secret_ref: String,
+                #[serde(default)]
+                actions: std::collections::BTreeSet<String>,
+                #[serde(default = "principal_enabled_default")]
+                enabled: bool,
+            }
+            fn principal_enabled_default() -> bool {
+                true
+            }
+            let input: PrincipalBody = serde_json::from_slice(body)
+                .map_err(|_| EngineError::config("invalid tenant principal request"))?;
+            let principal = TenantPrincipal {
+                name: (*name).into(),
+                namespace: ns.into(),
+                password_secret_ref: input.password_secret_ref,
+                actions: input.actions,
+                enabled: input.enabled,
+            };
+            principal.validate()?;
+            return Ok((
+                ManagementRequest::MutateTenantPrincipal {
+                    mutation: TenantPrincipalMutation::Upsert { principal },
+                },
+                false,
+            ));
+        } else if *method == Method::DELETE {
+            return Ok((
+                ManagementRequest::MutateTenantPrincipal {
+                    mutation: TenantPrincipalMutation::Delete {
+                        namespace: ns.into(),
+                        name: (*name).into(),
+                    },
+                },
+                false,
+            ));
+        }
     }
     let key = headers
         .get("Idempotency-Key")
@@ -417,10 +518,25 @@ fn decode(
         .map_err(|_| EngineError::config("body must be a JSON object"))?;
     if route.first() == Some(&"virtual-databases") {
         let mutation = match (method.as_str(), route) {
-            ("POST", ["virtual-databases"]) => VirtualDatabaseMutation::Create {
-                definition: serde_json::from_value(value)
-                    .map_err(|_| EngineError::config("invalid virtual database definition"))?,
-            },
+            ("POST", ["virtual-databases"]) => {
+                if let Some(ns) = namespace {
+                    let object = value
+                        .as_object_mut()
+                        .ok_or_else(|| EngineError::config("body must be a JSON object"))?;
+                    if object.contains_key("namespace")
+                        && object.get("namespace").and_then(|v| v.as_str()) != Some(ns)
+                    {
+                        return Err(EngineError::config(
+                            "virtual database namespace is supplied by the route",
+                        ));
+                    }
+                    object.insert("namespace".into(), json!(ns));
+                }
+                VirtualDatabaseMutation::Create {
+                    definition: serde_json::from_value(value)
+                        .map_err(|_| EngineError::config("invalid virtual database definition"))?,
+                }
+            }
             (method, ["virtual-databases", name]) if method == "PUT" || method == "DELETE" => {
                 let object = value
                     .as_object_mut()
@@ -430,6 +546,19 @@ fn decode(
                     return Err(EngineError::config(
                         "name and action are supplied by the route",
                     ));
+                }
+                if method == "PUT"
+                    && let Some(ns) = namespace
+                    && let Some(def) = object.get_mut("definition").and_then(|v| v.as_object_mut())
+                {
+                    if def.contains_key("namespace")
+                        && def.get("namespace").and_then(|v| v.as_str()) != Some(ns)
+                    {
+                        return Err(EngineError::config(
+                            "virtual database namespace is supplied by the route",
+                        ));
+                    }
+                    def.insert("namespace".into(), json!(ns));
                 }
                 object.insert("name".into(), json!(name));
                 object.insert(
@@ -446,15 +575,27 @@ fn decode(
             ManagementRequest::MutateVirtualDatabase {
                 mutation,
                 idempotency_key: key,
+                namespace: ns_owned,
             },
             false,
         ));
     }
     let action = match (method.as_str(), route) {
-        ("POST", ["sources"]) => ManagementAction::Register {
-            definition: serde_json::from_value(value)
-                .map_err(|_| EngineError::config("invalid source definition"))?,
-        },
+        ("POST", ["sources"]) => {
+            let mut definition: DataSourceDefinition = serde_json::from_value(value)
+                .map_err(|_| EngineError::config("invalid source definition"))?;
+            if let Some(ns) = namespace {
+                if let Some(def_ns) = &definition.namespace
+                    && def_ns != ns
+                {
+                    return Err(EngineError::config(
+                        "source namespace does not match tenant route",
+                    ));
+                }
+                definition.namespace = Some(ns.to_owned());
+            }
+            ManagementAction::Register { definition }
+        }
         (method, ["sources", id]) if method == "PATCH" || method == "DELETE" => {
             let object = value
                 .as_object_mut()
@@ -491,6 +632,7 @@ fn decode(
         ManagementRequest::Submit {
             action,
             idempotency_key: key,
+            namespace: ns_owned,
         },
         true,
     ))

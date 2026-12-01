@@ -143,6 +143,15 @@ impl QueryHandler {
             Err(error) => return Err(error.clone()),
             _ => return Err(EngineError::new("XX000", "invalid catalog headers reply")),
         };
+        let tenant_principal = if self.config.users.iter().any(|u| u.name == r.principal) {
+            None
+        } else {
+            headers
+                .principals
+                .iter()
+                .find(|p| p.enabled && p.name == r.principal)
+                .cloned()
+        };
         let scope = modorch_fedengine_policy::session_metadata_scope(
             &self.config,
             &r.principal,
@@ -364,7 +373,9 @@ impl QueryHandler {
             .collect();
         analyzer.namespace = Some(modorch_fedengine_ddl::BindingNamespace {
             catalog: r.session.database.clone(),
-            allow_cross_database: self.config.pgwire.allow_cross_database,
+            allow_cross_database: self.config.pgwire.allow_cross_database
+                && !self.config.management.tenant_isolation
+                && tenant_principal.is_none(),
             search_path: modorch_fedengine_pg_compat::effective_path(&r.session, &scope),
             relations,
             bindings,
@@ -377,16 +388,21 @@ impl QueryHandler {
         }
         if let Some((name, required_action)) = index_ownership_target(&business_sql)? {
             let source = analyzer.bind(&name, false)?.source;
-            let connection_id = definitions
-                .iter()
-                .find(|d| d.id == source)
+            let source_def = definitions.iter().find(|d| d.id == source);
+            let connection_id = source_def
                 .and_then(|d| d.organization.as_ref())
                 .map(|o| &o.connection_id);
-            if !self.config.grants.iter().any(|g| {
-                g.principal == r.principal
-                    && (g.source == source || connection_id.is_some_and(|cid| &g.source == cid))
-                    && g.actions.contains(required_action)
-            }) {
+            let allowed = if let Some(tp) = &tenant_principal {
+                source_def.is_some_and(|d| d.namespace.as_deref() == Some(tp.namespace.as_str()))
+                    && tp.actions.contains(required_action)
+            } else {
+                self.config.grants.iter().any(|g| {
+                    g.principal == r.principal
+                        && (g.source == source || connection_id.is_some_and(|cid| &g.source == cid))
+                        && g.actions.contains(required_action)
+                })
+            };
+            if !allowed {
                 return Err(EngineError::denied("index operation is not granted"));
             }
             let hub_payload = CatalogRequest::Indexes(source);

@@ -34,36 +34,58 @@ pub fn session_metadata_scope(
     effective: &[DataSourceDefinition],
 ) -> Result<modorch_fedengine_contract::MetadataScope> {
     let database = session.database.as_str();
+    use modorch_fedengine_contract::{MetadataScope, VisibleCatalog};
+    let headers = headers.into();
+    let is_static_user = config.users.iter().any(|u| u.name == principal);
+    let tenant_principal = if is_static_user {
+        None
+    } else {
+        headers
+            .principals
+            .iter()
+            .find(|p| p.enabled && p.name == principal)
+    };
+    if !is_static_user && tenant_principal.is_none() {
+        return Err(EngineError::denied("unknown principal"));
+    }
     if effective
         .iter()
-        .any(|d| d.organization.is_some() && d.catalog_alias == database)
+        .any(|d| (d.organization.is_some() || d.namespace.is_some()) && d.catalog_alias == database)
     {
         return Err(EngineError::new(
             "3D000",
             "internal execution catalog is not a connectable database",
         ));
     }
-    use modorch_fedengine_contract::{MetadataScope, VisibleCatalog};
-    if !config.users.iter().any(|u| u.name == principal) {
-        return Err(EngineError::denied("unknown principal"));
-    }
-    let headers = headers.into();
     let can_connect = |db: &VirtualDatabase| {
         db.config.owner == principal || db.config.connect.iter().any(|u| u == principal)
     };
-    let virtual_database = headers
-        .databases
+    let visible_databases: Vec<VirtualDatabase> = if let Some(tp) = tenant_principal {
+        headers
+            .databases
+            .iter()
+            .filter(|d| d.config.namespace.as_deref() == Some(tp.namespace.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        headers.databases.clone()
+    };
+    let virtual_database = visible_databases
         .iter()
         .find(|d| d.config.name == database)
         .cloned();
     if let Some(oid) = session.database_oid {
         let current = virtual_database.as_ref().map(|d| d.oid).or_else(|| {
-            headers
-                .sources
-                .iter()
-                .find(|h| !h.source.deleted && h.source.catalog_alias == database)
-                .and_then(|h| h.snapshot.as_ref())
-                .map(|s| s.database_oid)
+            if tenant_principal.is_some() {
+                None
+            } else {
+                headers
+                    .sources
+                    .iter()
+                    .find(|h| !h.source.deleted && h.source.catalog_alias == database)
+                    .and_then(|h| h.snapshot.as_ref())
+                    .map(|s| s.database_oid)
+            }
         });
         if current != Some(oid) {
             return Err(EngineError::new(
@@ -71,6 +93,12 @@ pub fn session_metadata_scope(
                 "connected database was removed or replaced; reconnect",
             ));
         }
+    }
+    if tenant_principal.is_some() && virtual_database.is_none() {
+        return Err(EngineError::new(
+            "3D000",
+            format!("database {} does not exist", quote_identifier(database)),
+        ));
     }
     if let Some(db) = &virtual_database {
         if session.database_oid.is_none() && !can_connect(db) {
@@ -94,28 +122,47 @@ pub fn session_metadata_scope(
         {
             continue;
         }
+        if let Some(tp) = tenant_principal
+            && source.namespace.as_deref() != Some(tp.namespace.as_str())
+        {
+            continue;
+        }
         let Some(definition) = effective.iter().find(|d| d.id == source.id && d.enabled) else {
             continue;
         };
         let Some(snapshot) = &header.snapshot else {
             continue;
         };
-        let grants: Vec<_> = config
-            .grants
-            .iter()
-            .filter(|g| {
-                g.principal == principal
-                    && (g.source == source.id
-                        || definition
-                            .organization
-                            .as_ref()
-                            .is_some_and(|o| g.source == o.connection_id))
-                    && (g.schema == "*" || definition.allowed_schemas.contains(&g.schema))
-            })
-            .cloned()
-            .collect();
+        let grants: Vec<_> = if let Some(tp) = tenant_principal {
+            if tp.actions.is_empty() {
+                vec![]
+            } else {
+                vec![Grant {
+                    principal: principal.into(),
+                    source: source.id.clone(),
+                    schema: "*".into(),
+                    object: "*".into(),
+                    actions: tp.actions.clone(),
+                }]
+            }
+        } else {
+            config
+                .grants
+                .iter()
+                .filter(|g| {
+                    g.principal == principal
+                        && (g.source == source.id
+                            || definition
+                                .organization
+                                .as_ref()
+                                .is_some_and(|o| g.source == o.connection_id))
+                        && (g.schema == "*" || definition.allowed_schemas.contains(&g.schema))
+                })
+                .cloned()
+                .collect()
+        };
         catalogs.push(VisibleCatalog {
-            internal: definition.organization.is_some(),
+            internal: definition.organization.is_some() || definition.namespace.is_some(),
             id: source.id.clone(),
             catalog: source.catalog_alias.clone(),
             snapshot_id: snapshot.id.clone(),
@@ -192,13 +239,25 @@ pub fn session_metadata_scope(
         a.id.cmp(&b.id)
             .then_with(|| a.snapshot_id.cmp(&b.snapshot_id))
     });
+    let visible_roles = tenant_principal.map(|tp| {
+        let mut roles = vec!["fedengine_system".to_string()];
+        roles.extend(
+            headers
+                .principals
+                .iter()
+                .filter(|p| p.namespace == tp.namespace)
+                .map(|p| p.name.clone()),
+        );
+        roles
+    });
     Ok(MetadataScope {
         database: database.into(),
         principal: principal.into(),
         catalogs,
         virtual_database,
-        // pg_database describes the cluster; CONNECT is checked separately.
-        databases: headers.databases,
+        // pg_database describes the cluster (or tenant namespace for tenant principals); CONNECT is checked separately.
+        databases: visible_databases,
+        visible_roles,
     })
 }
 #[derive(Clone)]
@@ -207,8 +266,23 @@ pub struct Authorize {
     pub analysis: Analysis,
 }
 pub fn authorize(config: &Config, request: &Authorize) -> Result<()> {
+    authorize_with_principals(config, &[], request)
+}
+pub fn authorize_with_principals(
+    config: &Config,
+    principals: &[TenantPrincipal],
+    request: &Authorize,
+) -> Result<()> {
     let a = &request.analysis;
-    if !config.users.iter().any(|u| u.name == request.principal) {
+    let is_static_user = config.users.iter().any(|u| u.name == request.principal);
+    let tenant_principal = if is_static_user {
+        None
+    } else {
+        principals
+            .iter()
+            .find(|p| p.enabled && p.name == request.principal)
+    };
+    if !is_static_user && tenant_principal.is_none() {
         return Err(EngineError::denied("unknown principal"));
     }
     for object in &a.objects {
@@ -217,6 +291,11 @@ pub fn authorize(config: &Config, request: &Authorize) -> Result<()> {
             .iter()
             .find(|s| s.id == object.source && s.enabled)
             .ok_or_else(|| EngineError::denied("disabled source"))?;
+        if let Some(tp) = tenant_principal
+            && source.namespace.as_deref() != Some(tp.namespace.as_str())
+        {
+            return Err(EngineError::denied("object is outside tenant namespace"));
+        }
         if a.kind != Kind::Query && source.read_only {
             return Err(EngineError::denied("data source is read-only"));
         }
@@ -232,17 +311,21 @@ pub fn authorize(config: &Config, request: &Authorize) -> Result<()> {
         } else {
             &a.action
         };
-        let allowed = config.grants.iter().any(|g| {
-            g.principal == request.principal
-                && (g.source == object.source
-                    || source
-                        .organization
-                        .as_ref()
-                        .is_some_and(|o| g.source == o.connection_id))
-                && (g.schema == "*" || g.schema == object.schema)
-                && (g.object == "*" || g.object == object.name)
-                && g.actions.contains(action)
-        });
+        let allowed = if let Some(tp) = tenant_principal {
+            tp.actions.contains(action)
+        } else {
+            config.grants.iter().any(|g| {
+                g.principal == request.principal
+                    && (g.source == object.source
+                        || source
+                            .organization
+                            .as_ref()
+                            .is_some_and(|o| g.source == o.connection_id))
+                    && (g.schema == "*" || g.schema == object.schema)
+                    && (g.object == "*" || g.object == object.name)
+                    && g.actions.contains(action)
+            })
+        };
         if !allowed {
             return Err(EngineError::denied("object action is not granted"));
         }
@@ -285,18 +368,22 @@ pub struct PolicyFactory {
 struct PolicyModule {
     config: Arc<Config>,
     registry: Option<ServiceHandle<DataSourceRegistry>>,
+    storage: Option<ServiceHandle<modorch_fedengine_contract::ManagementStorage>>,
 }
 impl ModuleFactory for PolicyFactory {
     fn descriptor(&self) -> ComponentDescriptor {
         let mut d = ComponentDescriptor::new(ComponentRef::module("policy-manager"));
-        d.requires
-            .push(ComponentRef::initiator("datasource-registry"));
+        d.requires.extend([
+            ComponentRef::initiator("datasource-registry"),
+            ComponentRef::initiator("duckdb-instance"),
+        ]);
         d
     }
     fn create(&self, _: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
         Ok(Box::new(PolicyModule {
             config: self.config.clone(),
             registry: None,
+            storage: None,
         }))
     }
 }
@@ -306,6 +393,10 @@ impl Lifecycle for PolicyModule {
         self.registry = Some(
             ctx.services
                 .get(&ComponentRef::initiator("datasource-registry"), "registry")?,
+        );
+        self.storage = Some(
+            ctx.services
+                .get(&ComponentRef::initiator("duckdb-instance"), "storage")?,
         );
         Ok(())
     }
@@ -322,6 +413,7 @@ impl Module for PolicyModule {
             handler: Box::new(PolicyHandler {
                 config: self.config.clone(),
                 registry: self.registry.clone().unwrap(),
+                storage: self.storage.clone().unwrap(),
             }),
             subscriptions: vec![SubscriptionSpec::new(
                 20,
@@ -334,6 +426,7 @@ impl Module for PolicyModule {
 struct PolicyHandler {
     config: Arc<Config>,
     registry: ServiceHandle<DataSourceRegistry>,
+    storage: ServiceHandle<modorch_fedengine_contract::ManagementStorage>,
 }
 #[async_trait]
 impl SerialHandler for PolicyHandler {
@@ -345,7 +438,19 @@ impl SerialHandler for PolicyHandler {
         let r = message.payload::<Authorize>()?;
         let mut effective = (*self.config).clone();
         effective.datasources = self.registry.acquire()?.definitions();
-        Ok(Arc::new(authorize(&effective, &r)))
+        let principals = if self.config.management.enabled {
+            match self.storage.acquire()?.port.catalog_headers().await {
+                Ok(heads) => heads.principals,
+                Err(error) => return Ok(Arc::new(Err::<(), EngineError>(error))),
+            }
+        } else {
+            vec![]
+        };
+        Ok(Arc::new(authorize_with_principals(
+            &effective,
+            &principals,
+            &r,
+        )))
     }
 }
 

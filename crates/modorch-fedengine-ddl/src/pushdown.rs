@@ -850,6 +850,7 @@ mod tests {
             id: DataSourceId(id.into()),
             kind,
             catalog_alias: alias.into(),
+            namespace: None,
             secret_ref: "unused".into(),
             organization: None,
             default_schema: "public".into(),

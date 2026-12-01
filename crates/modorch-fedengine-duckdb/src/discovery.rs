@@ -30,8 +30,11 @@ pub(super) fn discover(
             connect: vec![],
         };
         let plan = credentials::attach_plan(
-            &connection.secret_ref,
-            &config.management.credentials_directory,
+            credentials::SecretSource {
+                reference: &connection.secret_ref,
+                directory: &config.management.credentials_directory,
+                namespace: connection.namespace.as_deref(),
+            },
             connection.kind,
             alias,
             true,

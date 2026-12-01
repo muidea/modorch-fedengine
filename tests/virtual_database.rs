@@ -29,6 +29,7 @@ fn config(temp: &common::TestDirectory) -> Config {
     });
     c.virtual_databases = vec![VirtualDatabaseConfig {
         name: "fedengine".into(),
+        namespace: None,
         owner: "fedengine".into(),
         connect: vec![],
         allow_connections: true,
@@ -282,6 +283,7 @@ async fn role_owners_connect_privileges_and_system_catalogs_follow_current_user(
     c.virtual_databases[0].connect.push("reader".into());
     c.virtual_databases.push(VirtualDatabaseConfig {
         name: "reader".into(),
+        namespace: None,
         owner: "reader".into(),
         connect: vec![],
         allow_connections: true,

@@ -1,16 +1,19 @@
 use crate::initiator::fw;
 use futures::{Sink, SinkExt};
-use modorch::{ComponentRef, Destination, ExternalEventHub};
+use modorch::{ComponentRef, Destination, ExternalEventHub, TaskScheduler};
 use modorch::{FrameworkResult, prelude::async_trait};
 use modorch_fedengine_catalog::{CATALOG_TOPIC, CatalogReply, CatalogRequest};
-use modorch_fedengine_core::{Config, EngineError, PgwireConfig, Result};
+use modorch_fedengine_core::{Config, EngineError, PgwireConfig, Result, resolve_secret};
 use modorch_fedengine_pg_compat::pg_error;
 use pgwire::{
     api::{
         auth::{
             driver::AuthOutcome,
             mechanism::AuthMechanismFactory,
-            sasl::{SaslMechanisms, scram::ScramAuth},
+            sasl::{
+                SaslMechanisms,
+                scram::{ScramAuth, gen_salted_password},
+            },
             *,
         },
         *,
@@ -53,15 +56,75 @@ pub(super) fn load_tls(config: &PgwireConfig) -> FrameworkResult<Option<TlsAccep
         .map_err(|_| fw("invalid TLS certificate/key pair"))?;
     Ok(Some(TlsAcceptor::from(Arc::new(config))))
 }
-#[derive(Debug)]
-struct Passwords(Arc<BTreeMap<String, Password>>);
+struct Passwords {
+    static_passwords: Arc<BTreeMap<String, Password>>,
+    config: Arc<Config>,
+    hub: ExternalEventHub,
+    tasks: TaskScheduler,
+}
+impl Debug for Passwords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Passwords")
+            .field("static_users", &self.static_passwords.len())
+            .finish()
+    }
+}
 #[async_trait]
 impl AuthSource for Passwords {
     async fn get_password(&self, login: &LoginInfo) -> PgWireResult<Password> {
-        self.0
-            .get(login.user().unwrap_or(""))
-            .cloned()
-            .ok_or_else(|| pg_error(EngineError::new("28P01", "authentication failed")))
+        let user = login.user().unwrap_or("");
+        if let Some(password) = self.static_passwords.get(user) {
+            return Ok(password.clone());
+        }
+        if !self.config.management.enabled || user.is_empty() {
+            return Err(pg_error(EngineError::new("28P01", "authentication failed")));
+        }
+        let timeout = std::time::Duration::from_millis(self.config.pgwire.startup_timeout_ms);
+        let hub_payload = CatalogRequest::Headers;
+        let hub_options = modorch::MessageOptions {
+            payload_bytes: Some(modorch_fedengine_core::HubPayloadBytes::hub_payload_bytes(
+                &hub_payload,
+            )),
+            ..Default::default()
+        };
+        let reply = self
+            .hub
+            .request::<_, modorch_fedengine_core::Result<CatalogReply>>(
+                CATALOG_TOPIC,
+                Destination::Component(ComponentRef::module("catalog-manager")),
+                hub_payload,
+                hub_options,
+            )
+            .map_err(|_| pg_error(EngineError::new("28P01", "authentication failed")))?
+            .wait(timeout)
+            .await
+            .map_err(|_| pg_error(EngineError::new("28P01", "authentication failed")))?;
+        let principal = match reply.as_ref() {
+            Ok(CatalogReply::Headers(heads)) => heads
+                .principals
+                .iter()
+                .find(|p| p.enabled && p.name == user)
+                .cloned(),
+            _ => None,
+        }
+        .ok_or_else(|| pg_error(EngineError::new("28P01", "authentication failed")))?;
+        let directory = self.config.management.credentials_directory.clone();
+        self.tasks
+            .spawn_blocking_io(move |_| {
+                let raw = resolve_secret(
+                    &principal.password_secret_ref,
+                    &directory,
+                    Some(&principal.namespace),
+                )
+                .map_err(|e| fw(e.to_string()))?;
+                let salt = rand::random::<[u8; 16]>().to_vec();
+                let hash = gen_salted_password(&raw, &salt, 4096);
+                Ok(Password::new(Some(salt), hash))
+            })
+            .map_err(|_| pg_error(EngineError::new("28P01", "authentication failed")))?
+            .wait_finished()
+            .await
+            .map_err(|_| pg_error(EngineError::new("28P01", "authentication failed")))
     }
 }
 struct Parameters {
@@ -293,6 +356,7 @@ impl Authentication {
         passwords: Arc<BTreeMap<String, Password>>,
         config: Arc<Config>,
         hub: ExternalEventHub,
+        tasks: TaskScheduler,
         ready: Arc<Notify>,
         failed: tokio_util::sync::CancellationToken,
     ) -> Self {
@@ -302,9 +366,12 @@ impl Authentication {
         });
         Self {
             driver: AuthDriver::new(parameters.clone()),
-            mechanisms: SaslMechanisms::new(vec![Arc::new(ScramAuth::new(Arc::new(Passwords(
-                passwords,
-            ))))]),
+            mechanisms: SaslMechanisms::new(vec![Arc::new(ScramAuth::new(Arc::new(Passwords {
+                static_passwords: passwords,
+                config: config.clone(),
+                hub: hub.clone(),
+                tasks,
+            })))]),
             parameters,
             tls_required: config.pgwire.tls_required,
             config,

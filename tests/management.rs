@@ -445,6 +445,7 @@ async fn zero_source_online_activation_catalog_refresh_rollback_portal_drain_and
     config.pgwire.allow_cross_database = true; // Explicitly exercise the legacy federation extension.
     config.virtual_databases = vec![VirtualDatabaseConfig {
         name: "fedengine".into(),
+        namespace: None,
         owner: "fedengine".into(),
         connect: vec![],
         allow_connections: true,
@@ -1879,6 +1880,7 @@ async fn metadata_scale_refresh_preserves_query_admission_and_memory_budget() {
     );
     config.virtual_databases = vec![VirtualDatabaseConfig {
         name: "bench".into(),
+        namespace: None,
         owner: "fedengine".into(),
         connect: vec![],
         allow_connections: true,

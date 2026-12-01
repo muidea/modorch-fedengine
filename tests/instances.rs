@@ -22,6 +22,7 @@ fn config(directory: &TestDirectory) -> Config {
     config.duckdb.threads = 1;
     config.virtual_databases = vec![VirtualDatabaseConfig {
         name: "hostdb".into(),
+        namespace: None,
         owner: "fedengine".into(),
         connect: vec![],
         allow_connections: true,

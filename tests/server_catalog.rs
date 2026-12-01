@@ -16,6 +16,7 @@ fn fixture() -> (Config, CatalogHeader, DataSourceDefinition) {
             incarnation: incarnation.clone(),
             kind: definition.kind,
             catalog_alias: definition.catalog_alias.clone(),
+            namespace: None,
             desired_revision: 1,
             applied_revision: Some(1),
             desired_enabled: true,
@@ -185,6 +186,7 @@ fn user_database_connect_and_mapped_objects_have_independent_authorization() {
         revision: 1,
         config: VirtualDatabaseConfig {
             name: "fedengine".into(),
+            namespace: None,
             owner: "fedengine".into(),
             connect: vec![],
             allow_connections: true,
@@ -206,6 +208,7 @@ fn user_database_connect_and_mapped_objects_have_independent_authorization() {
     let heads = CatalogHeads {
         sources: vec![header.clone()],
         databases: vec![db.clone()],
+        principals: vec![],
     };
     let scope = metadata_scope(
         &config,
@@ -250,6 +253,7 @@ fn user_database_connect_and_mapped_objects_have_independent_authorization() {
     let heads = CatalogHeads {
         sources: vec![],
         databases: vec![db],
+        principals: vec![],
     };
     assert!(metadata_scope(&config, "fedengine", "fedengine", heads, &[]).is_ok()); // Empty business database is connectable.
 }

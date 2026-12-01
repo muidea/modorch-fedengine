@@ -979,6 +979,7 @@ async fn remote_crud_federation_ddl_index_generation_and_zero_cross_source_effec
     virtual_config.datasources[1].allowed_schemas = vec!["erp".into()];
     virtual_config.virtual_databases = vec![VirtualDatabaseConfig {
         name: "fedengine".into(),
+        namespace: None,
         owner: "fedengine".into(),
         connect: vec![],
         allow_connections: true,

@@ -31,6 +31,7 @@ fn config() -> (Config, TestDirectory) {
     c.duckdb.temp_directory = temporary.path().join("tmp").to_string_lossy().into_owned();
     c.virtual_databases = vec![VirtualDatabaseConfig {
         name: "protocol_db".into(),
+        namespace: None,
         owner: c.users[0].name.clone(),
         connect: vec![],
         allow_connections: true,

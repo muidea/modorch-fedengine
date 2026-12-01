@@ -307,20 +307,36 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
 }
 
 /// Configured login roles use the same durable, non-recycled OID allocator as objects.
-pub(super) fn initialize_roles(conn: &Connection, users: &[UserConfig]) -> Result<()> {
+pub(super) fn initialize_roles(
+    conn: &Connection,
+    users: &[UserConfig],
+    principals: &[TenantPrincipal],
+) -> Result<()> {
+    let static_names: Vec<String> = users.iter().map(|u| u.name.clone()).collect();
+    sync_roles(conn, &static_names, principals)
+}
+
+pub(super) fn sync_roles(
+    conn: &Connection,
+    static_user_names: &[String],
+    principals: &[TenantPrincipal],
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM _fedengine.meta_pg_roles WHERE _snapshot_id=''",
+        [],
+    )
+    .map_err(engine_error)?;
     let mut rows = Rows::new();
-    for (name, oid, login) in std::iter::once(("fedengine_system".to_string(), 10, false)).chain(
-        users
-            .iter()
-            .map(|user| {
-                Ok((
-                    user.name.clone(),
-                    crate::identity::oid(conn, "login-role", &[&user.name])?,
-                    true,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?,
-    ) {
+    let mut entries = vec![("fedengine_system".to_string(), 10u32, false)];
+    for name in static_user_names {
+        let oid = crate::identity::oid(conn, "login-role", &[name])?;
+        entries.push((name.clone(), oid, true));
+    }
+    for principal in principals {
+        let oid = crate::identity::oid(conn, "login-role", &[&principal.name])?;
+        entries.push((principal.name.clone(), oid, principal.enabled));
+    }
+    for (name, oid, login) in entries {
         push(
             &mut rows,
             "pg_roles",
@@ -1075,6 +1091,7 @@ mod tests {
             database: "business".into(),
             principal: "test".into(),
             catalogs: vec![],
+            visible_roles: None,
         };
         let namespaces: Vec<String> = conn
             .prepare(&format!(
@@ -1168,6 +1185,7 @@ mod tests {
                 stale: false,
                 mapping: None,
             }],
+            visible_roles: None,
         };
         let queries = include_str!("../../../tests/fixtures/metadata/jdbc-pg16-queries.txt");
         for line in queries.lines().filter(|s| s.starts_with("execute ")) {
@@ -1705,6 +1723,7 @@ mod tests {
                 stale: false,
                 mapping: None,
             }],
+            visible_roles: None,
         };
         let mut times = Vec::new();
         for _ in 0..30 {

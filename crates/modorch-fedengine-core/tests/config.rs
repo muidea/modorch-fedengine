@@ -52,6 +52,7 @@ fn virtual_databases_share_strict_names_principals_and_binding_limits() {
     c.duckdb.database_path = "./data/config-test.duckdb".into();
     let definition = VirtualDatabaseConfig {
         name: "account".into(),
+        namespace: None,
         owner: c.users[0].name.clone(),
         connect: vec![],
         allow_connections: true,
@@ -139,4 +140,152 @@ fn disabled_ingress_skips_only_transport_authentication_and_address_validation()
     c.pgwire.query_timeout_ms = 1000;
     c.users.clear();
     assert!(c.validate_for_ingress(false, false).is_err());
+}
+
+#[test]
+fn tenant_isolation_and_namespace_secret_validation() {
+    let mut c = configuration();
+    c.management.enabled = false;
+    c.management.tenant_isolation = true;
+    c.duckdb.database_path = "./data/tenant-test.duckdb".into();
+    assert!(c.validate().is_err());
+
+    c.management.enabled = true;
+    c.pgwire.allow_cross_database = true;
+    assert!(c.validate().is_err());
+
+    c.pgwire.allow_cross_database = false;
+    c.users.clear();
+    // Existing standalone sources without namespace must be rejected under tenant_isolation.
+    assert!(c.validate().is_err());
+
+    c.datasources.clear();
+    c.grants.clear();
+    c.capabilities.clear();
+    assert!(c.validate().is_ok());
+
+    assert!(valid_tenant_namespace("t001"));
+    assert!(valid_tenant_namespace("tenant-01_a"));
+    for bad in [
+        "",
+        "-t001",
+        "pg_catalog",
+        "PG_TEMP_1",
+        "information_schema",
+        "_fedengine",
+        "public",
+        "system",
+        "t001/sub",
+    ] {
+        assert!(!valid_tenant_namespace(bad), "namespace {bad} should fail");
+    }
+
+    assert!(valid_namespace_secret_ref("t001", "file:t001/pg.dsn"));
+    assert!(valid_namespace_secret_ref(
+        "t001",
+        "file:t001/nested/cred.json"
+    ));
+    for bad in [
+        "ENV_VAR_NAME",
+        "file:pg.dsn",
+        "file:t002/pg.dsn",
+        "file:t001/",
+        "file:t001/../t002/pg.dsn",
+        "file:/t001/pg.dsn",
+    ] {
+        assert!(
+            !valid_namespace_secret_ref("t001", bad),
+            "secret ref {bad} should fail"
+        );
+    }
+
+    let db = VirtualDatabaseConfig {
+        name: "t001".into(),
+        namespace: Some("t001".into()),
+        owner: "tenant_user".into(),
+        connect: vec![],
+        allow_connections: true,
+        schemas: vec![
+            VirtualSchemaConfig {
+                name: "crm".into(),
+                source: DataSourceId("src_crm".into()),
+                remote_schema: "public".into(),
+            },
+            VirtualSchemaConfig {
+                name: "CRM".into(),
+                source: DataSourceId("src_erp".into()),
+                remote_schema: "public".into(),
+            },
+        ],
+    };
+    let users = ["tenant_user".to_string()].into_iter().collect();
+    assert!(db.validate(&users).is_err());
+
+    let system_schema_db = VirtualDatabaseConfig {
+        schemas: vec![VirtualSchemaConfig {
+            name: "SYSTEM".into(),
+            source: DataSourceId("src_crm".into()),
+            remote_schema: "public".into(),
+        }],
+        ..db
+    };
+    assert!(system_schema_db.validate(&users).is_err());
+
+    let p = TenantPrincipal {
+        name: "t001_admin".into(),
+        namespace: "t001".into(),
+        password_secret_ref: "file:t001/pgwire.password".into(),
+        actions: ["SELECT".into(), "INSERT".into()].into_iter().collect(),
+        enabled: true,
+    };
+    assert!(p.validate().is_ok());
+
+    let bad_p = TenantPrincipal {
+        actions: ["DROP".into()].into_iter().collect(),
+        ..p
+    };
+    assert!(bad_p.validate().is_err());
+
+    // Static user password_secret_ref accepts file: references.
+    let mut static_file = configuration();
+    static_file.users[0].password_secret_ref = "file:admin.password".into();
+    assert!(static_file.validate().is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_secret_enforces_namespace_directory_and_rejects_symlink_escape() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "fedengine-ns-secret-{}-{}",
+        std::process::id(),
+        nanos
+    ));
+    let _ = std::fs::create_dir_all(root.join("secrets/t001"));
+    let _ = std::fs::create_dir_all(root.join("secrets/t002"));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+
+    let secrets_dir = root.join("secrets");
+    std::fs::write(secrets_dir.join("t001/pw"), "secret-one\n").unwrap();
+    std::fs::write(secrets_dir.join("t002/pw"), "secret-two\n").unwrap();
+    std::os::unix::fs::symlink(secrets_dir.join("t002/pw"), secrets_dir.join("t001/escape"))
+        .unwrap();
+
+    let dir = secrets_dir.to_str().unwrap();
+    assert_eq!(
+        resolve_secret("file:t001/pw", dir, Some("t001")).unwrap(),
+        "secret-one"
+    );
+    assert!(resolve_secret("file:t002/pw", dir, Some("t001")).is_err());
+    assert!(resolve_secret("file:t001/escape", dir, Some("t001")).is_err());
+    assert!(resolve_secret("ENV_VAR", dir, Some("t001")).is_err());
 }

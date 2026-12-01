@@ -2,7 +2,7 @@ import { createRegistration, dialectMeta } from './organization.js';
 import { createBrowser } from './browser.js';
 import { createNavigator } from './navigator.js';
 const $ = (selector, root = document) => root.querySelector(selector);
-const apiBase = '/api/v1';
+const apiBase = window.__MDH_API_BASE ?? new URL('../api/v1', window.location.href).pathname.replace(/\/$/, '');
 const terminal = new Set(['Succeeded', 'Failed', 'Interrupted']);
 const labels = {
   Registered: '已登记', Activating: '激活中', Active: '运行中', Draining: '排空中',

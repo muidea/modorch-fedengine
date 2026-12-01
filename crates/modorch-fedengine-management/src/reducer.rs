@@ -4,21 +4,35 @@ use std::collections::BTreeSet;
 pub(super) fn conflict(message: &str) -> EngineError {
     EngineError::new("40001", message)
 }
-pub(super) fn accept(
-    state: &mut ManagementState,
-    action: ManagementAction,
-    key: String,
-    digest: String,
-    operation_id: String,
-    capacity: usize,
-    mysql_identity_policy: MysqlIdentityPolicy,
-) -> Result<()> {
+pub(super) struct AcceptRequest<'a> {
+    pub action: ManagementAction,
+    pub key: String,
+    pub digest: String,
+    pub operation_id: String,
+    pub capacity: usize,
+    pub mysql_identity_policy: MysqlIdentityPolicy,
+    pub expected_namespace: Option<&'a str>,
+}
+
+pub(super) fn accept(state: &mut ManagementState, request: AcceptRequest<'_>) -> Result<()> {
+    let AcceptRequest {
+        action,
+        key,
+        digest,
+        operation_id,
+        capacity,
+        mysql_identity_policy,
+        expected_namespace,
+    } = request;
     if key.is_empty() || key.len() > 256 {
         return Err(EngineError::config(
             "Idempotency-Key must contain 1 to 256 bytes",
         ));
     }
     if let Some(previous) = state.operations.values().find(|o| o.idempotency_key == key) {
+        if expected_namespace.is_some() && previous.namespace.as_deref() != expected_namespace {
+            return Err(conflict("idempotency key was used in another namespace"));
+        }
         return if previous.parameter_digest == digest {
             Ok(())
         } else {
@@ -39,8 +53,15 @@ pub(super) fn accept(
             "management operation queue is full",
         ));
     }
-    let (incarnation, target_revision) = match &action {
+    let (incarnation, namespace, target_revision) = match &action {
         ManagementAction::Register { definition } => {
+            if let Some(ns) = expected_namespace
+                && definition.namespace.as_deref() != Some(ns)
+            {
+                return Err(EngineError::config(
+                    "source namespace does not match tenant route",
+                ));
+            }
             validate_source(definition)?;
             validate_organization(state, definition)?;
             if state.sources.values().filter(|s| !s.deleted).count() >= 128 {
@@ -56,6 +77,7 @@ pub(super) fn accept(
             }
             let incarnation = uuid::Uuid::new_v4().to_string();
             let mut definition = definition.clone();
+            let namespace = definition.namespace.clone();
             definition.enabled = false;
             let revision = SourceRevision {
                 incarnation: incarnation.clone(),
@@ -86,6 +108,7 @@ pub(super) fn accept(
                         }
                         _ => unreachable!(),
                     },
+                    namespace: namespace.clone(),
                     desired_revision: 1,
                     applied_revision: None,
                     desired_enabled: false,
@@ -97,10 +120,15 @@ pub(super) fn accept(
                     catalog_snapshot: None,
                 },
             );
-            (incarnation, 1)
+            (incarnation, namespace, 1)
         }
         _ => {
             let current = state.source(action.id())?.clone();
+            if let Some(ns) = expected_namespace
+                && current.namespace.as_deref() != Some(ns)
+            {
+                return Err(EngineError::new("42704", "source does not exist"));
+            }
             let target = action.target().unwrap();
             if target.incarnation != current.incarnation
                 || target.expected_revision != current.desired_revision
@@ -222,7 +250,11 @@ pub(super) fn accept(
                 source.desired_enabled = false;
             }
             source.current_operation = Some(operation_id.clone());
-            (current.incarnation, source.desired_revision)
+            (
+                current.incarnation,
+                current.namespace,
+                source.desired_revision,
+            )
         }
     };
     let now = chrono::Utc::now().to_rfc3339();
@@ -233,6 +265,7 @@ pub(super) fn accept(
             idempotency_key: key,
             parameter_digest: digest,
             incarnation,
+            namespace,
             target_revision,
             action,
             status: OperationStatus::Pending,

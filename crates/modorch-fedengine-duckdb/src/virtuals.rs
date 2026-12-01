@@ -23,7 +23,11 @@ fn save(conn: &Connection, db: &VirtualDatabase) -> Result<()> {
     conn.execute("INSERT INTO _fedengine.virtual_databases VALUES (?,?) ON CONFLICT(name) DO UPDATE SET payload=excluded.payload", params![db.config.name,payload]).map_err(engine_error)?;
     Ok(())
 }
-pub(super) fn initialize(conn: &Connection, config: &Config) -> Result<()> {
+pub(super) fn initialize(
+    conn: &Connection,
+    config: &Config,
+    principals: &[TenantPrincipal],
+) -> Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS _fedengine.virtual_databases(name VARCHAR PRIMARY KEY,payload VARCHAR NOT NULL);
         CREATE TABLE IF NOT EXISTS _fedengine.virtual_database_overrides(name VARCHAR PRIMARY KEY,config VARCHAR);
         CREATE TABLE IF NOT EXISTS _fedengine.virtual_database_receipts(key VARCHAR PRIMARY KEY,request VARCHAR NOT NULL,payload VARCHAR NOT NULL)").map_err(engine_error)?;
@@ -57,8 +61,14 @@ pub(super) fn initialize(conn: &Connection, config: &Config) -> Result<()> {
             definitions.insert(name, definition);
         }
     }
-    let users = config.users.iter().map(|u| u.name.clone()).collect();
-    validate_definitions(&definitions.values().cloned().collect::<Vec<_>>(), &users)?;
+    let user_namespaces = build_user_namespaces(
+        &config.users.iter().map(|u| u.name.clone()).collect(),
+        principals,
+    );
+    validate_definitions(
+        &definitions.values().cloned().collect::<Vec<_>>(),
+        &user_namespaces,
+    )?;
     // Automatic definitions are reconciled from applied source heads during publication.
     let managed = read(conn)?
         .into_iter()
@@ -70,16 +80,40 @@ pub(super) fn initialize(conn: &Connection, config: &Config) -> Result<()> {
     }
     reconcile(conn, &definitions.into_values().collect::<Vec<_>>(), &names)
 }
+fn build_user_namespaces(
+    static_users: &BTreeSet<String>,
+    principals: &[TenantPrincipal],
+) -> BTreeMap<String, Option<String>> {
+    let mut map = BTreeMap::new();
+    for user in static_users {
+        map.insert(user.clone(), None);
+    }
+    for principal in principals {
+        map.insert(principal.name.clone(), Some(principal.namespace.clone()));
+    }
+    map
+}
 fn validate_definitions(
     definitions: &[VirtualDatabaseConfig],
-    users: &BTreeSet<String>,
+    user_namespaces: &BTreeMap<String, Option<String>>,
 ) -> Result<()> {
     if definitions.len() > 256 {
         return Err(EngineError::new("54000", "virtual database limit exceeded"));
     }
+    let users: BTreeSet<String> = user_namespaces.keys().cloned().collect();
     let mut names = BTreeSet::new();
     for db in definitions {
-        db.validate(users)?;
+        db.validate(&users)?;
+        if user_namespaces.get(&db.owner) != Some(&db.namespace)
+            || db
+                .connect
+                .iter()
+                .any(|u| user_namespaces.get(u) != Some(&db.namespace))
+        {
+            return Err(EngineError::denied(
+                "virtual database owner and CONNECT principals must belong to the database namespace",
+            ));
+        }
         if !names.insert(db.name.to_ascii_lowercase()) {
             return Err(EngineError::config("duplicate virtual database name"));
         }
@@ -180,12 +214,13 @@ pub(super) fn mutate(
     conn: &Connection,
     mutation: VirtualDatabaseMutation,
     key: String,
-    users: BTreeSet<String>,
+    expected_namespace: Option<String>,
+    static_users: BTreeSet<String>,
 ) -> Result<VirtualDatabaseReceipt> {
     if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(EngineError::config("invalid Idempotency-Key"));
     }
-    let request = serde_json::to_string(&mutation)
+    let request = serde_json::to_string(&(&expected_namespace, &mutation))
         .map_err(|_| EngineError::config("invalid virtual database mutation"))?;
     conn.execute_batch("BEGIN TRANSACTION")
         .map_err(engine_error)?;
@@ -221,6 +256,8 @@ pub(super) fn mutate(
                 "virtual database receipt budget exceeded",
             ));
         }
+        let principals = crate::storage::read_tenant_principals(conn)?;
+        let user_namespaces = build_user_namespaces(&static_users, &principals);
         let current = read(conn)?;
         let (name, target, definition) = match &mutation {
             VirtualDatabaseMutation::Create { definition } => {
@@ -246,9 +283,31 @@ pub(super) fn mutate(
                 "automatic database scope is managed through its source registrations",
             ));
         }
+        if let Some(ns) = &expected_namespace {
+            if let Some(old_db) = old
+                && old_db.config.namespace.as_deref() != Some(ns.as_str())
+            {
+                return Err(EngineError::new("3D000", "virtual database does not exist"));
+            }
+            if let Some(def) = &definition
+                && def.namespace.as_deref() != Some(ns.as_str())
+            {
+                return Err(EngineError::config(
+                    "virtual database namespace does not match tenant route",
+                ));
+            }
+        }
         if let Some(target) = target {
             let old =
                 old.ok_or_else(|| EngineError::new("3D000", "virtual database does not exist"))?;
+            if definition
+                .as_ref()
+                .is_some_and(|def| def.namespace != old.config.namespace)
+            {
+                return Err(EngineError::config(
+                    "virtual database namespace is immutable",
+                ));
+            }
             if old.oid != target.oid || old.revision != target.expected_revision {
                 return Err(EngineError::new(
                     "40001",
@@ -275,7 +334,7 @@ pub(super) fn mutate(
                 .filter(|d| !current.iter().any(|c| c.managed && c.config.name == d.name))
                 .cloned()
                 .collect::<Vec<_>>(),
-            &users,
+            &user_namespaces,
         )?;
         let state = crate::storage::read_heads(conn)?;
         if definition.as_ref().is_some_and(|d| {
@@ -295,6 +354,11 @@ pub(super) fn mutate(
         if let Some(definition) = &definition {
             for binding in &definition.schemas {
                 let source = state.source(&binding.source)?;
+                if source.namespace != definition.namespace {
+                    return Err(EngineError::denied(
+                        "virtual schema source belongs to another namespace",
+                    ));
+                }
                 let revision = state.revision(&source.incarnation, source.desired_revision)?;
                 if !revision
                     .bindings
@@ -508,6 +572,7 @@ fn organize(conn: &Connection, state: &ManagementState) -> Result<()> {
             .entry(target.virtual_database.clone())
             .or_insert_with(|| VirtualDatabaseConfig {
                 name: target.virtual_database.clone(),
+                namespace: None,
                 owner: target.owner.clone(),
                 connect: target.connect.clone(),
                 allow_connections: true,
@@ -611,7 +676,10 @@ pub(super) fn publish(conn: &Connection, state: &ManagementState) -> Result<()> 
         for index in 0..db.schemas.len() {
             let binding = &db.schemas[index];
             let source = state.sources.values().find(|s| {
-                s.id == binding.config.source && !s.deleted && s.status != SourceStatus::Disabled
+                s.id == binding.config.source
+                    && s.namespace == db.config.namespace
+                    && !s.deleted
+                    && s.status != SourceStatus::Disabled
             });
             let source_snapshot = source
                 .and_then(|s| s.catalog_snapshot.as_ref())
@@ -673,6 +741,7 @@ mod tests {
         .unwrap();
         config.virtual_databases = vec![VirtualDatabaseConfig {
             name: "fedengine".into(),
+            namespace: None,
             owner: "fedengine".into(),
             connect: vec![],
             allow_connections: true,
@@ -830,6 +899,7 @@ mod mutation_tests {
         .unwrap();
         let definition = VirtualDatabaseConfig {
             name: "account".into(),
+            namespace: None,
             owner: "fedengine".into(),
             connect: vec![],
             allow_connections: true,
@@ -855,7 +925,7 @@ mod mutation_tests {
                 ..definition.clone()
             },
         };
-        assert!(mutate(&conn, collision, "collision".into(), users.clone()).is_err());
+        assert!(mutate(&conn, collision, "collision".into(), None, users.clone()).is_err());
         assert_eq!(read(&conn).unwrap(), vec![original.clone()]);
         let receipts: i64 = conn
             .query_row(
@@ -872,14 +942,28 @@ mod mutation_tests {
             target: target.clone(),
             definition: changed.clone(),
         };
-        let receipt = mutate(&conn, replace.clone(), "replace".into(), users.clone()).unwrap();
+        let receipt = mutate(
+            &conn,
+            replace.clone(),
+            "replace".into(),
+            None,
+            users.clone(),
+        )
+        .unwrap();
         assert_eq!(receipt.revision, 2);
         assert_eq!(
-            mutate(&conn, replace.clone(), "replace".into(), users.clone()).unwrap(),
+            mutate(
+                &conn,
+                replace.clone(),
+                "replace".into(),
+                None,
+                users.clone()
+            )
+            .unwrap(),
             receipt
         );
         assert_eq!(
-            mutate(&conn, replace, "new-key".into(), users.clone())
+            mutate(&conn, replace, "new-key".into(), None, users.clone())
                 .unwrap_err()
                 .sqlstate,
             "40001"
@@ -892,6 +976,7 @@ mod mutation_tests {
                     target: target.clone()
                 },
                 "replace".into(),
+                None,
                 users.clone()
             )
             .unwrap_err()
@@ -909,7 +994,14 @@ mod mutation_tests {
                 expected_revision: 2,
             },
         };
-        let deleted = mutate(&conn, deletion.clone(), "delete".into(), users.clone()).unwrap();
+        let deleted = mutate(
+            &conn,
+            deletion.clone(),
+            "delete".into(),
+            None,
+            users.clone(),
+        )
+        .unwrap();
         crate::storage::initialize(&conn, &config).unwrap();
         assert!(
             read(&conn).unwrap().is_empty(),
@@ -919,16 +1011,24 @@ mod mutation_tests {
             &conn,
             VirtualDatabaseMutation::Create { definition },
             "create".into(),
+            None,
             users.clone(),
         )
         .unwrap();
         assert_ne!(created.oid, original.oid);
         assert_eq!(
-            mutate(&conn, deletion.clone(), "delete".into(), users.clone()).unwrap(),
+            mutate(
+                &conn,
+                deletion.clone(),
+                "delete".into(),
+                None,
+                users.clone()
+            )
+            .unwrap(),
             deleted
         );
         assert_eq!(
-            mutate(&conn, deletion, "aba".into(), users.clone())
+            mutate(&conn, deletion, "aba".into(), None, users.clone())
                 .unwrap_err()
                 .sqlstate,
             "40001"
@@ -940,5 +1040,229 @@ mod mutation_tests {
         assert_eq!(read(&conn).unwrap()[0].oid, created.oid);
         drop(conn);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tenant_principals_and_tenant_virtual_databases_enforce_namespace_isolation() {
+        use modorch_fedengine_contract::TenantPrincipalMutation;
+
+        let path = std::env::temp_dir().join(format!(
+            "fedengine-tenant-virtual-{}.duckdb",
+            uuid::Uuid::new_v4()
+        ));
+        let mut config = Config::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/config/federation.toml"),
+        )
+        .unwrap();
+        config.management.enabled = true;
+        config.management.tenant_isolation = true;
+        config.pgwire.allow_cross_database = false;
+        config.users.clear();
+        config.grants.clear();
+        config.capabilities.clear();
+        config.datasources = vec![
+            DataSourceDefinition {
+                id: DataSourceId("t001_crm".into()),
+                kind: DataSourceKind::Postgres,
+                catalog_alias: "t001_crm".into(),
+                namespace: Some("t001".into()),
+                secret_ref: "file:t001/crm.dsn".into(),
+                organization: None,
+                default_schema: "public".into(),
+                read_only: true,
+                ddl_enabled: false,
+                allowed_schemas: vec!["public".into()],
+                enabled: true,
+            },
+            DataSourceDefinition {
+                id: DataSourceId("t002_erp".into()),
+                kind: DataSourceKind::Postgres,
+                catalog_alias: "t002_erp".into(),
+                namespace: Some("t002".into()),
+                secret_ref: "file:t002/erp.dsn".into(),
+                organization: None,
+                default_schema: "public".into(),
+                read_only: true,
+                ddl_enabled: false,
+                allowed_schemas: vec!["public".into()],
+                enabled: true,
+            },
+        ];
+
+        let conn = Connection::open(&path).unwrap();
+        crate::storage::initialize(&conn, &config).unwrap();
+
+        let p1 = TenantPrincipal {
+            name: "t001_user".into(),
+            namespace: "t001".into(),
+            password_secret_ref: "file:t001/pg.pw".into(),
+            actions: ["SELECT".into()].into_iter().collect(),
+            enabled: true,
+        };
+        let p2 = TenantPrincipal {
+            name: "t002_user".into(),
+            namespace: "t002".into(),
+            password_secret_ref: "file:t002/pg.pw".into(),
+            actions: ["SELECT".into()].into_iter().collect(),
+            enabled: true,
+        };
+
+        let static_users = BTreeSet::new();
+        crate::storage::mutate_tenant_principal(
+            &conn,
+            TenantPrincipalMutation::Upsert {
+                principal: p1.clone(),
+            },
+            &static_users,
+        )
+        .unwrap();
+        crate::storage::mutate_tenant_principal(
+            &conn,
+            TenantPrincipalMutation::Upsert {
+                principal: p2.clone(),
+            },
+            &static_users,
+        )
+        .unwrap();
+
+        // Cross-namespace source binding in t001 DB must be rejected.
+        let cross_db = VirtualDatabaseMutation::Create {
+            definition: VirtualDatabaseConfig {
+                name: "t001".into(),
+                namespace: Some("t001".into()),
+                owner: "t001_user".into(),
+                connect: vec![],
+                allow_connections: true,
+                schemas: vec![VirtualSchemaConfig {
+                    name: "erp".into(),
+                    source: DataSourceId("t002_erp".into()),
+                    remote_schema: "public".into(),
+                }],
+            },
+        };
+        assert_eq!(
+            mutate(
+                &conn,
+                cross_db,
+                "cross".into(),
+                Some("t001".into()),
+                static_users.clone(),
+            )
+            .unwrap_err()
+            .sqlstate,
+            "42501"
+        );
+
+        // Creating t001 virtual DB with t001 owner & t001 source succeeds.
+        let ok_db = VirtualDatabaseMutation::Create {
+            definition: VirtualDatabaseConfig {
+                name: "t001".into(),
+                namespace: Some("t001".into()),
+                owner: "t001_user".into(),
+                connect: vec![],
+                allow_connections: true,
+                schemas: vec![VirtualSchemaConfig {
+                    name: "crm".into(),
+                    source: DataSourceId("t001_crm".into()),
+                    remote_schema: "public".into(),
+                }],
+            },
+        };
+        let receipt = mutate(
+            &conn,
+            ok_db.clone(),
+            "ok-t001".into(),
+            Some("t001".into()),
+            static_users.clone(),
+        )
+        .unwrap();
+        assert_eq!(receipt.name, "t001");
+
+        // Immutable namespace check on Replace without namespace filter.
+        assert_eq!(
+            mutate(
+                &conn,
+                VirtualDatabaseMutation::Replace {
+                    name: "t001".into(),
+                    target: modorch_fedengine_contract::VirtualDatabaseTarget {
+                        oid: receipt.oid,
+                        expected_revision: receipt.revision,
+                    },
+                    definition: VirtualDatabaseConfig {
+                        name: "t001".into(),
+                        namespace: None,
+                        owner: "t001_user".into(),
+                        connect: vec![],
+                        allow_connections: true,
+                        schemas: vec![],
+                    },
+                },
+                "flip-ns".into(),
+                None,
+                static_users.clone(),
+            )
+            .unwrap_err()
+            .sqlstate,
+            "22023"
+        );
+
+        // Deleting t001_user while referenced by t001 DB must be blocked.
+        assert_eq!(
+            crate::storage::mutate_tenant_principal(
+                &conn,
+                TenantPrincipalMutation::Delete {
+                    namespace: "t001".into(),
+                    name: "t001_user".into(),
+                },
+                &static_users,
+            )
+            .unwrap_err()
+            .sqlstate,
+            "40001"
+        );
+
+        // Deleting unused t002_user succeeds; cross-namespace delete rejected.
+        assert_eq!(
+            crate::storage::mutate_tenant_principal(
+                &conn,
+                TenantPrincipalMutation::Delete {
+                    namespace: "t001".into(),
+                    name: "t002_user".into(),
+                },
+                &static_users,
+            )
+            .unwrap_err()
+            .sqlstate,
+            "42704"
+        );
+        let del = crate::storage::mutate_tenant_principal(
+            &conn,
+            TenantPrincipalMutation::Delete {
+                namespace: "t002".into(),
+                name: "t002_user".into(),
+            },
+            &static_users,
+        )
+        .unwrap();
+        assert!(del.deleted);
+
+        // Reopen database to verify persisted tenant principal and virtual DB survive restart.
+        drop(conn);
+        let conn = Connection::open(&path).unwrap();
+        crate::storage::initialize(&conn, &config).unwrap();
+        let heads = crate::storage::read_tenant_principals(&conn).unwrap();
+        assert_eq!(heads, vec![p1]);
+        assert_eq!(read(&conn).unwrap().len(), 1);
+        let role_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM _fedengine.meta_pg_roles WHERE _snapshot_id='' AND rolname='t001_user'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(role_count, 1);
+        drop(conn);
+        let _ = std::fs::remove_file(path);
     }
 }

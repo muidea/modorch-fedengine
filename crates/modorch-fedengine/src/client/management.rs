@@ -83,7 +83,13 @@ impl FedEngineManagementClient {
     pub async fn source(&self, id: FedEngineSourceId) -> Result<FedEngineSourceView> {
         self.grant.source_allowed(&id)?;
         let reply = self
-            .call(ManagementRequest::Get(id.clone()), id.0.len())
+            .call(
+                ManagementRequest::Get {
+                    id: id.clone(),
+                    namespace: None,
+                },
+                id.0.len(),
+            )
             .await?;
         match reply.as_ref() {
             Ok(ManagementReply::Source(view)) => {
@@ -122,6 +128,7 @@ impl FedEngineManagementClient {
                 ManagementRequest::Submit {
                     action,
                     idempotency_key: key.into(),
+                    namespace: None,
                 },
                 bytes,
             )
@@ -149,7 +156,13 @@ impl FedEngineManagementClient {
     pub async fn operation(&self, id: &str) -> Result<FedEngineManagementOperation> {
         key_valid(id)?;
         let reply = self
-            .call(ManagementRequest::Operation(id.into()), id.len())
+            .call(
+                ManagementRequest::Operation {
+                    id: id.into(),
+                    namespace: None,
+                },
+                id.len(),
+            )
             .await?;
         self.operation_reply(reply.as_ref())
     }
@@ -157,7 +170,13 @@ impl FedEngineManagementClient {
     pub async fn database(&self, name: &str) -> Result<FedEngineDatabase> {
         self.grant.database_allowed(name)?;
         let reply = self
-            .call(ManagementRequest::VirtualDatabase(name.into()), name.len())
+            .call(
+                ManagementRequest::VirtualDatabase {
+                    name: name.into(),
+                    namespace: None,
+                },
+                name.len(),
+            )
             .await?;
         match reply.as_ref() {
             Ok(ManagementReply::VirtualDatabase(db)) => {
@@ -203,6 +222,7 @@ impl FedEngineManagementClient {
                 ManagementRequest::MutateVirtualDatabase {
                     mutation,
                     idempotency_key: key.into(),
+                    namespace: None,
                 },
                 bytes,
             )

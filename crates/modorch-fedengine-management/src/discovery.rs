@@ -23,6 +23,7 @@ impl DiscoveryJobs {
 }
 struct Job {
     digest: Vec<u8>,
+    namespace: Option<String>,
     expires: i64,
     cancel: CancellationToken,
     view: DiscoveryJob,
@@ -33,19 +34,21 @@ fn engine(_: modorch::FrameworkError) -> EngineError {
 impl Coordinator {
     pub async fn discovery(&self, request: &DiscoveryRequest) -> Result<DiscoveryJob> {
         let now = chrono::Utc::now().timestamp();
-        let (id, issued_at, connection) = match request {
-            DiscoveryRequest::Get(id) | DiscoveryRequest::Cancel(id) => {
+        let (id, issued_at, connection, namespace) = match request {
+            DiscoveryRequest::Get { id, namespace }
+            | DiscoveryRequest::Cancel { id, namespace } => {
                 let jobs = self.discovery.0.lock().unwrap();
                 let job = jobs
                     .get(id)
                     .filter(|j| j.view.status == "running" || j.expires >= now)
+                    .filter(|j| namespace.is_none() || j.namespace == *namespace)
                     .ok_or_else(|| {
                         EngineError::new(
                             "42704",
                             "discovery expired or does not exist; start a new discovery",
                         )
                     })?;
-                if matches!(request, DiscoveryRequest::Cancel(_)) {
+                if matches!(request, DiscoveryRequest::Cancel { .. }) {
                     job.cancel.cancel();
                 }
                 return Ok(job.view.clone());
@@ -54,14 +57,24 @@ impl Coordinator {
                 id,
                 issued_at,
                 connection,
-            } => (id, *issued_at, connection),
+                namespace,
+            } => (id, *issued_at, connection, namespace),
         };
+        if let Some(ns) = namespace
+            && connection.namespace.as_deref() != Some(ns.as_str())
+        {
+            return Err(EngineError::config(
+                "discovery connection namespace does not match tenant route",
+            ));
+        }
         connection.validate()?;
         uuid::Uuid::parse_str(id).map_err(|_| EngineError::config("invalid discovery id"))?;
         if issued_at < now - 300 || issued_at > now + 30 {
             return Err(EngineError::config("discovery submission expired"));
         }
-        let digest = Sha256::digest(serde_json::to_vec(&(issued_at, connection)).unwrap()).to_vec();
+        let digest =
+            Sha256::digest(serde_json::to_vec(&(namespace, issued_at, connection)).unwrap())
+                .to_vec();
         let leases = (
             self.control.acquire().map_err(engine)?,
             self.storage.acquire().map_err(engine)?,
@@ -110,6 +123,7 @@ impl Coordinator {
                 id.clone(),
                 Job {
                     digest,
+                    namespace: namespace.clone(),
                     expires: now + 300,
                     cancel: cancel.clone(),
                     view: view.clone(),
@@ -138,7 +152,11 @@ impl Coordinator {
                 let mut candidates = port.discover_databases(connection.clone(), cancel.clone(), Box::new((slot,memory,leases))).await?;
                 for candidate in &mut candidates {
                     let key = SourceOrganization { connection_id: connection.id.clone(), instance: connection.instance.clone(), database: candidate.database.clone(), virtual_database: "discovery".into(), owner: "discovery".into(), connect: vec![] }.native_key(connection.kind);
-                    for source in state.sources.values().filter(|s| !s.deleted) {
+                    for source in state
+                        .sources
+                        .values()
+                        .filter(|s| !s.deleted && s.namespace == connection.namespace)
+                    {
                         let definition = &state.revision(&source.incarnation, source.desired_revision)?.definition;
                         if let Some(target) = &definition.organization && target.native_key(definition.kind) == key {
                             candidate.virtual_database = Some(target.virtual_database.clone());

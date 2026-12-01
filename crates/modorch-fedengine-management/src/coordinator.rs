@@ -326,9 +326,10 @@ impl Coordinator {
                 Some(ControlAction::Mount {
                     previous: previous
                         .clone()
-                        .filter(|_| registry.get(&source.id).is_ok()),
+                        .filter(|_| registry.get(&source.id).is_ok())
+                        .map(Box::new),
                     next: if is_apply && outcome.error.is_none() {
-                        Some(desired.clone())
+                        Some(Box::new(desired.clone()))
                     } else {
                         None
                     },

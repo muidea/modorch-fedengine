@@ -29,6 +29,8 @@ pub struct ManagementConfig {
     pub drain_timeout_ms: u64,
     pub request_timeout_ms: u64,
     pub mysql_identity_policy: MysqlIdentityPolicy,
+    #[serde(default)]
+    pub tenant_isolation: bool,
 }
 impl Default for ManagementConfig {
     fn default() -> Self {
@@ -43,7 +45,45 @@ impl Default for ManagementConfig {
             drain_timeout_ms: 30_000,
             request_timeout_ms: 10_000,
             mysql_identity_policy: MysqlIdentityPolicy::Preserve,
+            tenant_isolation: false,
         }
+    }
+}
+
+fn tenant_principal_enabled_default() -> bool {
+    true
+}
+
+/// Dynamic PGWire login and authorization record bound to a single tenant namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantPrincipal {
+    pub name: String,
+    pub namespace: String,
+    pub password_secret_ref: String,
+    #[serde(default)]
+    pub actions: BTreeSet<String>,
+    #[serde(default = "tenant_principal_enabled_default")]
+    pub enabled: bool,
+}
+
+impl TenantPrincipal {
+    pub fn validate(&self) -> Result<()> {
+        if !identifier(&self.name)
+            || self.name.len() > 63
+            || self.name == "fedengine_system"
+            || !valid_tenant_namespace(&self.namespace)
+            || !valid_namespace_secret_ref(&self.namespace, &self.password_secret_ref)
+            || self
+                .actions
+                .iter()
+                .any(|action| !matches!(action.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE"))
+        {
+            return Err(EngineError::config(
+                "invalid tenant principal name, namespace, password secret reference or actions",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -102,6 +142,8 @@ pub struct ManagedSource {
     pub incarnation: String,
     pub kind: DataSourceKind,
     pub catalog_alias: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
     pub desired_revision: u64,
     pub applied_revision: Option<u64>,
     pub desired_enabled: bool,
@@ -209,6 +251,8 @@ pub struct ManagementOperation {
     pub idempotency_key: String,
     pub parameter_digest: String,
     pub incarnation: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
     pub target_revision: u64,
     pub action: ManagementAction,
     pub status: OperationStatus,
@@ -327,6 +371,126 @@ pub fn valid_secret_ref(value: &str) -> bool {
         identifier(value)
     }
 }
+pub fn valid_tenant_namespace(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    !value.is_empty()
+        && value.len() <= 63
+        && value
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_alphanumeric() || (i > 0 && (b == b'_' || b == b'-')))
+        && ![
+            "pg_catalog",
+            "information_schema",
+            "sys",
+            "mysql",
+            "_fedengine",
+            "memory",
+            "main",
+            "temp",
+            "system",
+            "public",
+        ]
+        .contains(&lower.as_str())
+        && !lower.starts_with("pg_toast")
+        && !lower.starts_with("pg_temp")
+}
+pub fn valid_namespace_secret_ref(namespace: &str, reference: &str) -> bool {
+    if !valid_tenant_namespace(namespace) || !valid_secret_ref(reference) {
+        return false;
+    }
+    let Some(path) = reference.strip_prefix("file:") else {
+        return false;
+    };
+    let prefix = format!("{namespace}/");
+    path.strip_prefix(&prefix)
+        .is_some_and(|rest| !rest.is_empty())
+}
+pub fn valid_database_name(name: &str, namespace: Option<&str>) -> bool {
+    if let Some(ns) = namespace {
+        valid_tenant_namespace(ns) && name == ns
+    } else {
+        identifier(name)
+            && name.len() <= 63
+            && allowed_namespace(name)
+            && !["memory", "main", "temp", "system"].contains(&name.to_ascii_lowercase().as_str())
+    }
+}
+pub fn resolve_secret(reference: &str, directory: &str, namespace: Option<&str>) -> Result<String> {
+    let value = if let Some(ns) = namespace {
+        if !valid_namespace_secret_ref(ns, reference) {
+            return Err(EngineError::config(
+                "tenant credential reference must use file:<namespace>/...",
+            ));
+        }
+        let base = Path::new(directory)
+            .canonicalize()
+            .map_err(|_| EngineError::config("credential directory unavailable"))?;
+        let ns_base = base
+            .join(ns)
+            .canonicalize()
+            .map_err(|_| EngineError::config("tenant credential directory unavailable"))?;
+        if !ns_base.starts_with(&base) {
+            return Err(EngineError::config(
+                "tenant credential directory must remain within the configured directory",
+            ));
+        }
+        let relative = reference
+            .strip_prefix("file:")
+            .expect("validated file reference");
+        let path = base
+            .join(relative)
+            .canonicalize()
+            .map_err(|_| EngineError::config("credential file unavailable"))?;
+        if !path.starts_with(&ns_base) || !path.is_file() {
+            return Err(EngineError::config(
+                "credential file must remain within the tenant credential directory",
+            ));
+        }
+        let metadata = std::fs::metadata(&path)
+            .map_err(|_| EngineError::config("credential file unavailable"))?;
+        if metadata.len() > 65_536 {
+            return Err(EngineError::config("credential file exceeds size limit"));
+        }
+        std::fs::read_to_string(path)
+            .map_err(|_| EngineError::config("credential file unavailable"))?
+    } else {
+        if !valid_secret_ref(reference) {
+            return Err(EngineError::config("invalid credential reference"));
+        }
+        if let Some(relative) = reference.strip_prefix("file:") {
+            let base = Path::new(directory)
+                .canonicalize()
+                .map_err(|_| EngineError::config("credential directory unavailable"))?;
+            let path = base
+                .join(relative)
+                .canonicalize()
+                .map_err(|_| EngineError::config("credential file unavailable"))?;
+            if !path.starts_with(&base) || !path.is_file() {
+                return Err(EngineError::config(
+                    "credential file must remain within the configured directory",
+                ));
+            }
+            let metadata = std::fs::metadata(&path)
+                .map_err(|_| EngineError::config("credential file unavailable"))?;
+            if metadata.len() > 65_536 {
+                return Err(EngineError::config("credential file exceeds size limit"));
+            }
+            std::fs::read_to_string(path)
+                .map_err(|_| EngineError::config("credential file unavailable"))?
+        } else {
+            std::env::var(reference)
+                .map_err(|_| EngineError::config("data source credential reference is missing"))?
+        }
+    };
+    let value = value.trim().to_owned();
+    if value.is_empty() {
+        return Err(EngineError::config(
+            "data source credential reference is empty",
+        ));
+    }
+    Ok(value)
+}
 pub fn allowed_namespace(value: &str) -> bool {
     identifier(value)
         && ![
@@ -341,6 +505,15 @@ pub fn allowed_namespace(value: &str) -> bool {
         && !value.to_ascii_lowercase().starts_with("pg_temp")
 }
 pub fn validate_source(source: &DataSourceDefinition) -> Result<()> {
+    if let Some(ns) = &source.namespace
+        && (!valid_tenant_namespace(ns)
+            || !valid_namespace_secret_ref(ns, &source.secret_ref)
+            || source.organization.is_some())
+    {
+        return Err(EngineError::config(
+            "invalid tenant source namespace, credential reference or organization",
+        ));
+    }
     if let Some(target) = &source.organization {
         target.validate(source.kind)?;
         if target

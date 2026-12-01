@@ -1,41 +1,16 @@
 use modorch_fedengine_core::*;
-use std::path::Path;
 
+#[cfg(test)]
 pub(super) fn resolve(reference: &str, directory: &str) -> Result<String> {
-    if !valid_secret_ref(reference) {
-        return Err(EngineError::config("invalid credential reference"));
-    }
-    let value = if let Some(relative) = reference.strip_prefix("file:") {
-        let base = Path::new(directory)
-            .canonicalize()
-            .map_err(|_| EngineError::config("credential directory unavailable"))?;
-        let path = base
-            .join(relative)
-            .canonicalize()
-            .map_err(|_| EngineError::config("credential file unavailable"))?;
-        if !path.starts_with(&base) || !path.is_file() {
-            return Err(EngineError::config(
-                "credential file must remain within the configured directory",
-            ));
-        }
-        let metadata = std::fs::metadata(&path)
-            .map_err(|_| EngineError::config("credential file unavailable"))?;
-        if metadata.len() > 65_536 {
-            return Err(EngineError::config("credential file exceeds size limit"));
-        }
-        std::fs::read_to_string(path)
-            .map_err(|_| EngineError::config("credential file unavailable"))?
-    } else {
-        std::env::var(reference)
-            .map_err(|_| EngineError::config("data source credential reference is missing"))?
-    };
-    let value = value.trim().to_owned();
-    if value.is_empty() {
-        return Err(EngineError::config(
-            "data source credential reference is empty",
-        ));
-    }
-    Ok(value)
+    resolve_in_namespace(reference, directory, None)
+}
+
+pub(super) fn resolve_in_namespace(
+    reference: &str,
+    directory: &str,
+    namespace: Option<&str>,
+) -> Result<String> {
+    resolve_secret(reference, directory, namespace)
 }
 
 #[cfg(all(test, unix))]
@@ -171,26 +146,38 @@ fn format_attach_options(kind: DataSourceKind, read_only: bool, extra: &[String]
     opts.join(", ")
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SecretSource<'a> {
+    pub reference: &'a str,
+    pub directory: &'a str,
+    pub namespace: Option<&'a str>,
+}
+
 pub(super) fn attach_plan(
-    reference: &str,
-    directory: &str,
+    secret: SecretSource<'_>,
     kind: DataSourceKind,
     alias: &str,
     read_only: bool,
     default_schema: &str,
     organization: Option<&SourceOrganization>,
 ) -> Result<AttachPlan> {
+    let SecretSource {
+        reference,
+        directory,
+        namespace,
+    } = secret;
     if !kind.is_read_only_scanner() {
         let dsn = if let Some(target) = organization {
             target_dsn(
                 reference,
                 directory,
+                namespace,
                 kind,
                 &target.instance,
                 Some(&target.database),
             )?
         } else {
-            resolve(reference, directory)?
+            resolve_in_namespace(reference, directory, namespace)?
         };
         let extra: Vec<String> = Vec::new();
         return Ok(AttachPlan {
@@ -203,7 +190,7 @@ pub(super) fn attach_plan(
             ),
         });
     }
-    let raw = resolve(reference, directory)?;
+    let raw = resolve_in_namespace(reference, directory, namespace)?;
     let (host, port, database, username, password, options) = if let Some(target) = organization {
         target.instance.validate()?;
         let creds: OrganizedCredentials = serde_json::from_str(&raw).map_err(|_| {
@@ -332,12 +319,13 @@ pub(super) fn attach_plan(
 pub(super) fn target_dsn(
     reference: &str,
     directory: &str,
+    namespace: Option<&str>,
     kind: DataSourceKind,
     instance: &DatabaseInstance,
     database: Option<&str>,
 ) -> Result<String> {
     instance.validate()?;
-    let credentials: OrganizedCredentials = serde_json::from_str(&resolve(reference, directory)?)
+    let credentials: OrganizedCredentials = serde_json::from_str(&resolve_in_namespace(reference, directory, namespace)?)
         .map_err(|_| EngineError::config("organized connection requires credential JSON with username, password and optional options"))?;
     if credentials.username.is_empty()
         || credentials.username.contains('\0')
@@ -437,6 +425,7 @@ mod structured_tests {
         let dsn = target_dsn(
             "file:credentials.json",
             root.to_str().unwrap(),
+            None,
             DataSourceKind::Postgres,
             &instance,
             Some("actual"),
@@ -455,6 +444,7 @@ mod structured_tests {
         let mysql_dsn = target_dsn(
             "file:credentials.json",
             root.to_str().unwrap(),
+            None,
             DataSourceKind::Mysql,
             &instance,
             Some("LWLTEST"),
@@ -473,6 +463,7 @@ mod structured_tests {
             target_dsn(
                 "file:credentials.json",
                 root.to_str().unwrap(),
+                None,
                 DataSourceKind::Postgres,
                 &instance,
                 Some("actual")
@@ -484,6 +475,7 @@ mod structured_tests {
             target_dsn(
                 "file:credentials.json",
                 root.to_str().unwrap(),
+                None,
                 DataSourceKind::Postgres,
                 &instance,
                 Some("actual")
@@ -519,9 +511,13 @@ mod structured_tests {
             connect: vec![],
         };
 
+        let secret = SecretSource {
+            reference: "file:creds.json",
+            directory: root.to_str().unwrap(),
+            namespace: None,
+        };
         let gp = attach_plan(
-            "file:creds.json",
-            root.to_str().unwrap(),
+            secret,
             DataSourceKind::Greenplum,
             "gp_alias",
             true,
@@ -535,8 +531,7 @@ mod structured_tests {
         assert!(gp.attach_sql.contains("USE_TEXT_PROTOCOL true"));
 
         let kb = attach_plan(
-            "file:creds.json",
-            root.to_str().unwrap(),
+            secret,
             DataSourceKind::Kingbasees,
             "kb_alias",
             true,
@@ -548,8 +543,7 @@ mod structured_tests {
         assert!(kb.attach_sql.contains("USE_TEXT_PROTOCOL true"));
 
         let ora_rw = attach_plan(
-            "file:creds.json",
-            root.to_str().unwrap(),
+            secret,
             DataSourceKind::Oracle,
             "ora_rw_alias",
             false,
@@ -561,8 +555,7 @@ mod structured_tests {
         assert!(!ora_rw.attach_sql.contains("READ_ONLY"));
 
         let ora = attach_plan(
-            "file:creds.json",
-            root.to_str().unwrap(),
+            secret,
             DataSourceKind::Oracle,
             "ora_alias",
             true,
@@ -581,8 +574,7 @@ mod structured_tests {
         assert!(ora.attach_sql.contains("READ_ONLY"));
 
         let sqlsrv_rw = attach_plan(
-            "file:creds.json",
-            root.to_str().unwrap(),
+            secret,
             DataSourceKind::Sqlserver,
             "ss_rw_alias",
             false,
@@ -594,8 +586,7 @@ mod structured_tests {
         assert!(!sqlsrv_rw.attach_sql.contains("READ_ONLY"));
 
         let sqlsrv = attach_plan(
-            "file:creds.json",
-            root.to_str().unwrap(),
+            secret,
             DataSourceKind::Sqlserver,
             "ss_alias",
             true,
@@ -614,8 +605,7 @@ mod structured_tests {
         assert!(sqlsrv.attach_sql.contains("READ_ONLY"));
 
         let starrocks = attach_plan(
-            "file:creds.json",
-            root.to_str().unwrap(),
+            secret,
             DataSourceKind::Starrocks,
             "sr_alias",
             false,
@@ -631,16 +621,8 @@ mod structured_tests {
             DataSourceKind::Db2,
             DataSourceKind::Hana,
         ] {
-            let plan_rw = attach_plan(
-                "file:creds.json",
-                root.to_str().unwrap(),
-                kind,
-                "odbc_rw_alias",
-                false,
-                "APP",
-                Some(&org),
-            )
-            .unwrap();
+            let plan_rw =
+                attach_plan(secret, kind, "odbc_rw_alias", false, "APP", Some(&org)).unwrap();
             assert!(
                 plan_rw.attach_sql.contains("GUARDED_CRUD_ADMIN true"),
                 "{}",
@@ -652,16 +634,7 @@ mod structured_tests {
                 plan_rw.attach_sql
             );
 
-            let plan = attach_plan(
-                "file:creds.json",
-                root.to_str().unwrap(),
-                kind,
-                "odbc_alias",
-                true,
-                "APP",
-                Some(&org),
-            )
-            .unwrap();
+            let plan = attach_plan(secret, kind, "odbc_alias", true, "APP", Some(&org)).unwrap();
             let secret = plan.secret_sql.unwrap();
             assert!(secret.contains("TYPE odbc_catalog"), "{secret}");
             assert!(secret.contains(kind.dialect_name()), "{secret}");

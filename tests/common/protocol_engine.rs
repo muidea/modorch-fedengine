@@ -23,6 +23,7 @@ impl ProtocolEngine {
             id: DataSourceId("protocol_fixture".into()),
             kind: DataSourceKind::Postgres,
             catalog_alias: "protocol_db".into(),
+            namespace: None,
             secret_ref: "UNUSED_PROTOCOL_FIXTURE".into(),
             default_schema: "public".into(),
             allowed_schemas: vec!["public".into()],

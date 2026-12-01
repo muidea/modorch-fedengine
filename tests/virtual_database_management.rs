@@ -29,6 +29,7 @@ fn config(temp: &common::TestDirectory) -> Config {
     });
     c.virtual_databases = vec![VirtualDatabaseConfig {
         name: "fedengine".into(),
+        namespace: None,
         owner: "fedengine".into(),
         connect: vec![],
         allow_connections: true,

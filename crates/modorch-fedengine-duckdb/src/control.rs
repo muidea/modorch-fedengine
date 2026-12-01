@@ -86,8 +86,11 @@ pub(super) fn attach(
     let kind = source.kind;
     load_extension(conn, config, kind)?;
     let plan = crate::credentials::attach_plan(
-        &source.secret_ref,
-        &config.management.credentials_directory,
+        crate::credentials::SecretSource {
+            reference: &source.secret_ref,
+            directory: &config.management.credentials_directory,
+            namespace: source.namespace.as_deref(),
+        },
         kind,
         &source.catalog_alias,
         source.read_only,
@@ -254,6 +257,7 @@ pub(super) fn recover(
             idempotency_key: format!("recovery:{operation_id}"),
             parameter_digest: "startup-reconciliation".into(),
             incarnation: incarnation.clone(),
+            namespace: source.namespace.clone(),
             target_revision: desired.revision,
             action: ManagementAction::Apply {
                 id: source.id.clone(),
@@ -454,6 +458,7 @@ pub(super) fn initialize_static(
                     incarnation: revision.incarnation.clone(),
                     kind: d.kind,
                     catalog_alias: d.catalog_alias.clone(),
+                    namespace: d.namespace.clone(),
                     desired_revision: revision.revision,
                     applied_revision: d.enabled.then_some(revision.revision),
                     desired_enabled: d.enabled,

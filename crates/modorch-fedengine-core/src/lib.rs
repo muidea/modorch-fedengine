@@ -112,6 +112,8 @@ pub struct DataSourceDefinition {
     pub id: DataSourceId,
     pub kind: DataSourceKind,
     pub catalog_alias: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
     /// Environment variable name or a file: reference under the configured credential directory.
     pub secret_ref: String,
     #[serde(default)]
@@ -141,6 +143,7 @@ pub struct Config {
     pub management: ManagementConfig,
     #[serde(default)]
     pub datasources: Vec<DataSourceDefinition>,
+    #[serde(default)]
     pub users: Vec<UserConfig>,
     #[serde(default)]
     pub virtual_databases: Vec<VirtualDatabaseConfig>,
@@ -211,6 +214,8 @@ pub struct UserConfig {
 #[serde(deny_unknown_fields)]
 pub struct VirtualDatabaseConfig {
     pub name: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
     pub owner: String,
     #[serde(default)]
     pub connect: Vec<String>,
@@ -239,11 +244,7 @@ pub struct VirtualDatabase {
 impl VirtualDatabaseConfig {
     /// Shared validation for TOML reconciliation and trusted management requests.
     pub fn validate(&self, users: &BTreeSet<String>) -> Result<()> {
-        if !identifier(&self.name)
-            || self.name.len() > 63
-            || !allowed_namespace(&self.name)
-            || ["memory", "main", "temp", "system"]
-                .contains(&self.name.to_ascii_lowercase().as_str())
+        if !valid_database_name(&self.name, self.namespace.as_deref())
             || !users.contains(&self.owner)
             || self.connect.len() > 1024
             || self.connect.iter().any(|u| !users.contains(u))
@@ -255,10 +256,12 @@ impl VirtualDatabaseConfig {
         }
         let mut schemas = BTreeSet::new();
         for binding in &self.schemas {
+            let lower = binding.name.to_ascii_lowercase();
             if !identifier(&binding.name)
                 || binding.name.len() > 63
                 || !allowed_namespace(&binding.name)
-                || !schemas.insert(binding.name.clone())
+                || ["memory", "main", "temp", "system"].contains(&lower.as_str())
+                || !schemas.insert(lower)
                 || !allowed_namespace(&binding.remote_schema)
                 || binding.remote_schema.len() > 128
                 || !identifier(&binding.source.0)
@@ -394,26 +397,42 @@ impl Config {
         {
             return Err(EngineError::config("invalid management resource bounds"));
         }
+        if m.tenant_isolation && (!m.enabled || p.allow_cross_database) {
+            return Err(EngineError::config(
+                "tenant isolation requires managed storage and allow_cross_database = false",
+            ));
+        }
 
         let mut users = BTreeSet::new();
         for u in &self.users {
             if u.name.is_empty()
                 || u.name == "fedengine_system"
                 || !users.insert(u.name.clone())
-                || (pgwire && !identifier(&u.password_secret_ref))
+                || (pgwire && !valid_secret_ref(&u.password_secret_ref))
             {
                 return Err(EngineError::config("invalid/duplicate user"));
             }
         }
-        if users.is_empty() {
+        if !m.tenant_isolation && users.is_empty() {
             return Err(EngineError::config("at least one principal is required"));
         }
+        if m.tenant_isolation
+            && (self.datasources.iter().any(|s| s.namespace.is_none())
+                || self.virtual_databases.iter().any(|d| d.namespace.is_none()))
+        {
+            return Err(EngineError::config(
+                "tenant isolation requires namespace ownership on static sources and virtual databases",
+            ));
+        }
         if (!self.virtual_databases.is_empty()
-            || self.datasources.iter().any(|s| s.organization.is_some()))
+            || self
+                .datasources
+                .iter()
+                .any(|s| s.organization.is_some() || s.namespace.is_some()))
             && !self.management.enabled
         {
             return Err(EngineError::config(
-                "virtual databases require managed storage",
+                "virtual databases and tenant sources require managed storage",
             ));
         }
         if self.virtual_databases.len() > 256 {

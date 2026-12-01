@@ -731,6 +731,7 @@ mod tests {
                 schemas: vec![binding.clone()],
                 config: VirtualDatabaseConfig {
                     name: "account".into(),
+                    namespace: None,
                     owner: config.users[0].name.clone(),
                     connect: vec![],
                     allow_connections: true,
@@ -742,6 +743,7 @@ mod tests {
                 principal: config.users[0].name.clone(),
                 virtual_database: Some(database.clone()),
                 databases: vec![database],
+                visible_roles: None,
                 catalogs: vec![VisibleCatalog {
                     internal: false,
                     id: binding.config.source.clone(),

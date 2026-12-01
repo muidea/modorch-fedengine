@@ -17,6 +17,7 @@ fn configuration(temp: &common::TestDirectory) -> Config {
     config.users[0].password_secret_ref = "USER".into();
     config.virtual_databases = vec![VirtualDatabaseConfig {
         name: "fedengine".into(),
+        namespace: None,
         owner: "fedengine".into(),
         connect: vec![],
         allow_connections: true,

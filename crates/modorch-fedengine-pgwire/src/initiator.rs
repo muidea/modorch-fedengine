@@ -81,16 +81,18 @@ pub(super) fn fw(message: impl Into<String>) -> FrameworkError {
 impl Lifecycle for PgwireInitiator {
     async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
         let users = self.config.users.clone();
+        let credentials_directory = self.config.management.credentials_directory.clone();
         self.passwords = Arc::new(
             ctx.tasks
                 .spawn_blocking_io(move |_| {
                     let mut passwords = BTreeMap::new();
                     for user in users {
-                        let password = std::env::var(&user.password_secret_ref)
-                            .map_err(|_| fw("authentication SecretRef is missing"))?;
-                        if password.is_empty() {
-                            return Err(fw("authentication secret is empty"));
-                        }
+                        let password = modorch_fedengine_core::resolve_secret(
+                            &user.password_secret_ref,
+                            &credentials_directory,
+                            None,
+                        )
+                        .map_err(|_| fw("authentication SecretRef is missing or invalid"))?;
                         let salt = rand::random::<[u8; 16]>().to_vec();
                         let hash = gen_salted_password(&password, &salt, 4096);
                         passwords.insert(user.name, Password::new(Some(salt), hash));
@@ -156,13 +158,13 @@ impl Initiator for PgwireInitiator {
                 let (socket,_)=tokio::select!{biased;_=stop.cancelled()=>break,_=cancel.cancelled()=>break,result=listener.accept()=>result.map_err(|e|fw(e.to_string()))?};
                 let Ok(permit)=slots.clone().try_acquire_owned()else{drop(socket);continue;};
                 socket.set_nodelay(true).map_err(|e|fw(e.to_string()))?;
-                let config=config.clone();let tls=tls.clone();let passwords=passwords.clone();let hub=hub.clone();let cancellations=cancellations.clone();let stopped=stop.clone();let metrics=metrics.clone();
+                let config=config.clone();let tls=tls.clone();let passwords=passwords.clone();let hub=hub.clone();let cancellations=cancellations.clone();let stopped=stop.clone();let metrics=metrics.clone();let conn_tasks=tasks.clone();
                 tasks.spawn(move |shutdown|async move{
                     let _session=GaugeGuard::enter(metrics.active_sessions.clone());
                     let _permit=permit;let ready=Arc::new(Notify::new());let authenticated=ready.clone();
                     let backend=Arc::new(Backend::new(hub.clone(), config.clone(), cancellations.clone()));
                     let failed=CancellationToken::new();
-                    let auth=Arc::new(Authentication::new(passwords, config.clone(), hub, ready, failed.clone()));
+                    let auth=Arc::new(Authentication::new(passwords, config.clone(), hub, conn_tasks, ready, failed.clone()));
                     let handlers=Arc::new(Handlers{backend,auth,cancellations});
                     let process=pgwire::tokio::process_socket(socket,tls,handlers);tokio::pin!(process);
                     let startup=async{tokio::time::timeout(Duration::from_millis(config.pgwire.startup_timeout_ms),authenticated.notified()).await};

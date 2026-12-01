@@ -26,6 +26,10 @@ pub use modorch_fedengine_contract::ExecutionOutcome as FedEngineExecutionOutcom
 pub use modorch_fedengine_contract::PgType as FedEngineDataType;
 /// Source metadata and current desired/applied revisions.
 pub use modorch_fedengine_contract::SourceView as FedEngineSourceView;
+/// Dynamic tenant principal upsert or delete mutation.
+pub use modorch_fedengine_contract::TenantPrincipalMutation as FedEngineTenantPrincipalMutation;
+/// Receipt returned after mutating a dynamic tenant principal.
+pub use modorch_fedengine_contract::TenantPrincipalReceipt as FedEngineTenantPrincipalReceipt;
 /// CAS virtual database changes.
 pub use modorch_fedengine_contract::VirtualDatabaseMutation as FedEngineDatabaseMutation;
 /// Durable virtual database idempotency receipt.
@@ -52,6 +56,8 @@ pub use modorch_fedengine_core::SchemaBinding as FedEngineSchemaBinding;
 pub use modorch_fedengine_core::SourceStatus as FedEngineSourceStatus;
 /// Source CAS incarnation and revision.
 pub use modorch_fedengine_core::SourceTarget as FedEngineSourceTarget;
+/// Dynamic tenant-scoped PGWire login principal.
+pub use modorch_fedengine_core::TenantPrincipal as FedEngineTenantPrincipal;
 /// Published virtual database, including stable identity and revision.
 pub use modorch_fedengine_core::VirtualDatabase as FedEngineDatabase;
 /// Explicit virtual database configuration.

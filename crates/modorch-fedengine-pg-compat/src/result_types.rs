@@ -466,6 +466,7 @@ mod tests {
             database: session.database.clone(),
             principal: "test".into(),
             catalogs: vec![],
+            visible_roles: None,
         };
         let crate::CompatibilityPlan::Metadata(plan) =
             crate::plan_compatibility(&stmt.to_string(), &session, &scope, 1).unwrap()

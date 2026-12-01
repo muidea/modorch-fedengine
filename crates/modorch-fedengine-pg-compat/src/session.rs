@@ -547,6 +547,7 @@ fn reset(session: &mut SessionContext, name: &str) -> Result<()> {
             database: session.database.clone(),
             principal: String::new(),
             catalogs: vec![],
+            visible_roles: None,
         };
         setting(&SessionContext::default(), &scope, &name)?;
         session.settings.remove(&name);

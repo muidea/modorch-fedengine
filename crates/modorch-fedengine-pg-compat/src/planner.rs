@@ -166,6 +166,16 @@ fn permission_for_action(
     }
 }
 fn where_scope(name: &str, scope: &MetadataScope) -> Result<String> {
+    if name == "pg_roles"
+        && let Some(roles) = &scope.visible_roles
+    {
+        let list = roles
+            .iter()
+            .map(|r| quote_literal(r))
+            .collect::<Vec<_>>()
+            .join(",");
+        return Ok(format!("(p._snapshot_id='' AND p.rolname IN ({list}))"));
+    }
     let mut cases = vec!["p._snapshot_id=''".to_string()];
     let databases = if name == "pg_database" {
         scope.databases.iter().collect::<Vec<_>>()
@@ -2030,6 +2040,7 @@ mod tests {
             database: s.database.clone(),
             principal: "tester".into(),
             catalogs: vec![],
+            visible_roles: None,
         };
         (s, scope)
     }

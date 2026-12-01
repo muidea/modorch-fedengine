@@ -1,4 +1,7 @@
-use crate::{coordinator::Coordinator, reducer::accept};
+use crate::{
+    coordinator::Coordinator,
+    reducer::{AcceptRequest, accept},
+};
 use modorch::{prelude::*, *};
 use modorch_fedengine_contract::*;
 use modorch_fedengine_core::*;
@@ -96,7 +99,20 @@ impl SerialHandler for ManagerHandler {
     }
 }
 impl ManagerHandler {
-    async fn submit(&self, action: ManagementAction, key: String) -> Result<ManagementReply> {
+    async fn submit(
+        &self,
+        action: ManagementAction,
+        key: String,
+        expected_namespace: Option<&str>,
+    ) -> Result<ManagementReply> {
+        if let Some(ns) = expected_namespace
+            && let ManagementAction::Register { definition } = &action
+            && definition.namespace.as_deref() != Some(ns)
+        {
+            return Err(EngineError::config(
+                "source namespace does not match tenant route",
+            ));
+        }
         if let ManagementAction::Register { definition } = &action
             && let Some(target) = &definition.organization
         {
@@ -160,17 +176,21 @@ impl ManagerHandler {
             .storage
             .acquire()
             .map_err(framework_error)?;
+        let expected_ns = expected_namespace.map(str::to_owned);
         let state = storage
             .port
             .update(Box::new(move |state| {
                 accept(
                     state,
-                    action,
-                    update_key,
-                    digest,
-                    update_id,
-                    capacity,
-                    identity_policy,
+                    AcceptRequest {
+                        action,
+                        key: update_key,
+                        digest,
+                        operation_id: update_id,
+                        capacity,
+                        mysql_identity_policy: identity_policy,
+                        expected_namespace: expected_ns.as_deref(),
+                    },
                 )
             }))
             .await?;
@@ -217,15 +237,25 @@ impl ManagerHandler {
                     .await
                     .map(ManagementReply::Discovery);
             }
-            ManagementRequest::VirtualDatabases | ManagementRequest::VirtualDatabase(_) => {
+            ManagementRequest::VirtualDatabases { namespace }
+            | ManagementRequest::VirtualDatabase { namespace, .. } => {
                 let storage = self
                     .coordinator
                     .storage
                     .acquire()
                     .map_err(framework_error)?;
-                let databases = storage.port.catalog_headers().await?.databases;
+                let databases: Vec<_> = storage
+                    .port
+                    .catalog_headers()
+                    .await?
+                    .databases
+                    .into_iter()
+                    .filter(|d| {
+                        namespace.is_none() || d.config.namespace.as_deref() == namespace.as_deref()
+                    })
+                    .collect();
                 return match request {
-                    ManagementRequest::VirtualDatabase(name) => databases
+                    ManagementRequest::VirtualDatabase { name, .. } => databases
                         .into_iter()
                         .find(|d| d.config.name == *name)
                         .map(ManagementReply::VirtualDatabase)
@@ -238,6 +268,7 @@ impl ManagerHandler {
             ManagementRequest::MutateVirtualDatabase {
                 mutation,
                 idempotency_key,
+                namespace,
             } => {
                 let registry = self
                     .coordinator
@@ -257,6 +288,7 @@ impl ManagerHandler {
                     .virtual_database_mutation(
                         mutation.clone(),
                         idempotency_key.clone(),
+                        namespace.clone(),
                         self.coordinator
                             .config
                             .users
@@ -275,14 +307,75 @@ impl ManagerHandler {
                     .await?;
                 return Ok(ManagementReply::VirtualDatabaseReceipt(receipt));
             }
+            ManagementRequest::TenantPrincipals { namespace } => {
+                let storage = self
+                    .coordinator
+                    .storage
+                    .acquire()
+                    .map_err(framework_error)?;
+                let principals: Vec<_> = storage
+                    .port
+                    .catalog_headers()
+                    .await?
+                    .principals
+                    .into_iter()
+                    .filter(|p| {
+                        namespace
+                            .as_deref()
+                            .is_none_or(|ns| p.namespace.as_str() == ns)
+                    })
+                    .collect();
+                return Ok(ManagementReply::TenantPrincipals(principals));
+            }
+            ManagementRequest::MutateTenantPrincipal { mutation } => {
+                let registry = self
+                    .coordinator
+                    .registry
+                    .acquire()
+                    .map_err(framework_error)?;
+                let barrier=registry.instance.clone().try_write_owned().map_err(|_|EngineError::new("55P03","active execution prevents principal mutation; close or drain portals and retry"))?;
+                let storage = self
+                    .coordinator
+                    .storage
+                    .acquire()
+                    .map_err(framework_error)?;
+                let receipt = storage
+                    .port
+                    .tenant_principal_mutation(
+                        mutation.clone(),
+                        self.coordinator
+                            .config
+                            .users
+                            .iter()
+                            .map(|u| u.name.clone())
+                            .collect(),
+                        Box::new((
+                            barrier,
+                            registry,
+                            self.coordinator
+                                .storage
+                                .acquire()
+                                .map_err(framework_error)?,
+                        )),
+                    )
+                    .await?;
+                return Ok(ManagementReply::TenantPrincipalReceipt(receipt));
+            }
             _ => {}
         }
         if let ManagementRequest::Submit {
             action,
             idempotency_key,
+            namespace,
         } = request
         {
-            return self.submit(action.clone(), idempotency_key.clone()).await;
+            return self
+                .submit(
+                    action.clone(),
+                    idempotency_key.clone(),
+                    namespace.as_deref(),
+                )
+                .await;
         }
         if let ManagementRequest::Catalog {
             object,
@@ -292,8 +385,21 @@ impl ManagerHandler {
             object_type,
             offset,
             limit,
+            namespace,
         } = request
         {
+            if let Some(ns) = namespace.as_deref() {
+                let storage = self
+                    .coordinator
+                    .storage
+                    .acquire()
+                    .map_err(framework_error)?;
+                let state = storage.port.read().await?;
+                let source = state.source(id)?;
+                if source.namespace.as_deref() != Some(ns) {
+                    return Err(EngineError::new("42704", "source does not exist"));
+                }
+            }
             let hub_payload =
                 modorch_fedengine_catalog::CatalogRequest::Directory(DirectoryRequest {
                     object_bytes_limit: None,
@@ -345,23 +451,34 @@ impl ManagerHandler {
             .map_err(framework_error)?;
         let state = storage.port.read().await?;
         match request {
-            ManagementRequest::List => Ok(ManagementReply::Sources(
+            ManagementRequest::List { namespace } => Ok(ManagementReply::Sources(
                 state
                     .sources
                     .values()
-                    .filter(|s| !s.deleted)
+                    .filter(|s| {
+                        !s.deleted
+                            && (namespace.is_none()
+                                || s.namespace.as_deref() == namespace.as_deref())
+                    })
                     .map(|s| view(&state, s, &registry))
                     .collect::<Result<_>>()?,
             )),
-            ManagementRequest::Get(id) => Ok(ManagementReply::Source(Box::new(view(
-                &state,
-                state.source(id)?,
-                &registry,
-            )?))),
+            ManagementRequest::Get { id, namespace } => {
+                let source = state.source(id)?;
+                if let Some(ns) = namespace.as_deref()
+                    && source.namespace.as_deref() != Some(ns)
+                {
+                    return Err(EngineError::new("42704", "source does not exist"));
+                }
+                Ok(ManagementReply::Source(Box::new(view(
+                    &state, source, &registry,
+                )?)))
+            }
             ManagementRequest::Operations {
                 offset,
                 limit,
                 search,
+                namespace,
             } => {
                 if !(1..=100).contains(limit) || search.len() > 256 {
                     return Err(EngineError::config(
@@ -373,6 +490,11 @@ impl ManagerHandler {
                     .operations
                     .values()
                     .filter(|operation| {
+                        if let Some(ns) = namespace.as_deref()
+                            && operation.namespace.as_deref() != Some(ns)
+                        {
+                            return false;
+                        }
                         let action = match operation.action {
                             ManagementAction::Register { .. } => "register",
                             ManagementAction::Patch { .. } => "patch",
@@ -417,12 +539,17 @@ impl ManagerHandler {
                     },
                 ))
             }
-            ManagementRequest::Operation(id) => state
-                .operations
-                .get(id)
-                .cloned()
-                .map(ManagementReply::Operation)
-                .ok_or_else(|| EngineError::new("42704", "operation does not exist")),
+            ManagementRequest::Operation { id, namespace } => {
+                let op = state
+                    .operations
+                    .get(id)
+                    .filter(|op| {
+                        namespace.is_none() || op.namespace.as_deref() == namespace.as_deref()
+                    })
+                    .cloned()
+                    .ok_or_else(|| EngineError::new("42704", "operation does not exist"))?;
+                Ok(ManagementReply::Operation(op))
+            }
             ManagementRequest::Catalog { .. } => unreachable!(),
             ManagementRequest::DdlInvalidated(id) => {
                 let _ = self.coordinator.demand_repair.enqueue(
@@ -508,14 +635,17 @@ impl ManagerHandler {
                         },
                     },
                     format!("ddl:{}", uuid::Uuid::new_v4()),
+                    None,
                 )
                 .await
             }
             ManagementRequest::Discovery(_)
             | ManagementRequest::Submit { .. }
-            | ManagementRequest::VirtualDatabases
-            | ManagementRequest::VirtualDatabase(_)
-            | ManagementRequest::MutateVirtualDatabase { .. } => unreachable!(),
+            | ManagementRequest::VirtualDatabases { .. }
+            | ManagementRequest::VirtualDatabase { .. }
+            | ManagementRequest::MutateVirtualDatabase { .. }
+            | ManagementRequest::TenantPrincipals { .. }
+            | ManagementRequest::MutateTenantPrincipal { .. } => unreachable!(),
         }
     }
 }

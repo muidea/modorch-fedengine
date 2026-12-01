@@ -37,6 +37,7 @@ struct Context {
 }
 struct Job {
     digest: Vec<u8>,
+    namespace: Option<String>,
     expires: i64,
     cancel: CancellationToken,
     view: Value,
@@ -137,6 +138,7 @@ impl Browser {
     }
     async fn context(
         &self,
+        namespace: Option<&str>,
         name: &str,
         oid: u32,
         revision: u64,
@@ -171,7 +173,11 @@ impl Browser {
         let database = heads
             .databases
             .iter()
-            .find(|d| d.config.name == name && name != "_fedengine")
+            .find(|d| {
+                d.config.name == name
+                    && name != "_fedengine"
+                    && (namespace.is_none() || d.config.namespace.as_deref() == namespace)
+            })
             .cloned()
             .ok_or_else(|| EngineError::new("3D000", "virtual database does not exist"))?;
         if database.oid != oid || database.revision != revision {
@@ -206,6 +212,7 @@ impl Browser {
             stamp: current,
         })
     }
+    #[allow(dead_code)]
     pub async fn route(
         &self,
         method: &Method,
@@ -219,15 +226,27 @@ impl Browser {
             .split('/')
             .skip(4)
             .collect();
-        match route.as_slice() {
+        self.route_in_namespace(method, uri, headers, body, None, &route)
+            .await
+    }
+    pub async fn route_in_namespace(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &Bytes,
+        namespace: Option<&str>,
+        route: &[&str],
+    ) -> Result<Value> {
+        match route {
             ["queries", id] if *method == Method::POST => {
                 let tz = resolve_request_timezone(uri, headers)?;
                 let input: Start = serde_json::from_slice(body)
                     .map_err(|_| EngineError::config("invalid query request"))?;
-                self.start(id, input, tz).await
+                self.start(id, input, tz, namespace).await
             }
-            ["queries", id] if *method == Method::GET => self.job(id, false),
-            ["queries", id, "cancel"] if *method == Method::POST => self.job(id, true),
+            ["queries", id] if *method == Method::GET => self.job(id, false, namespace),
+            ["queries", id, "cancel"] if *method == Method::POST => self.job(id, true, namespace),
             [kind @ ("schemas" | "objects" | "object")] if *method == Method::GET => {
                 let p = axum::extract::Query::<Parameters>::try_from_uri(uri)
                     .map_err(|_| EngineError::config("invalid browser parameters"))?
@@ -243,10 +262,16 @@ impl Browser {
                     ));
                 }
                 let ctx = self
-                    .context(&p.database, p.oid, p.revision, p.stamp.as_deref())
+                    .context(
+                        namespace,
+                        &p.database,
+                        p.oid,
+                        p.revision,
+                        p.stamp.as_deref(),
+                    )
                     .await?;
                 let value = self.directory(kind, &p, &ctx).await?;
-                self.context(&p.database, p.oid, p.revision, Some(&ctx.stamp))
+                self.context(namespace, &p.database, p.oid, p.revision, Some(&ctx.stamp))
                     .await?;
                 Ok(value)
             }
@@ -565,6 +590,7 @@ impl Browser {
         id: &str,
         input: Start,
         timezone: modorch_fedengine_pg_compat::SessionTimeZone,
+        namespace: Option<&str>,
     ) -> Result<Value> {
         uuid::Uuid::parse_str(id).map_err(|_| EngineError::config("query id must be UUID"))?;
         let now = chrono::Utc::now().timestamp();
@@ -574,11 +600,17 @@ impl Browser {
             ));
         }
         browser_query::read_only(&input.sql)?;
-        let digest = Sha256::digest(serde_json::to_vec(&json!({"database":input.database,"oid":input.oid,"revision":input.revision,"sql":input.sql,"issued_at":input.issued_at,"timezone":timezone.display})).unwrap()).to_vec();
+        let digest = Sha256::digest(serde_json::to_vec(&json!({"namespace":namespace,"database":input.database,"oid":input.oid,"revision":input.revision,"sql":input.sql,"issued_at":input.issued_at,"timezone":timezone.display})).unwrap()).to_vec();
         {
             let mut jobs = self.jobs.lock().unwrap();
             jobs.retain(|_, j| j.running || j.expires >= now);
             if let Some(job) = jobs.get(id) {
+                if namespace.is_some() && job.namespace.as_deref() != namespace {
+                    return Err(EngineError::new(
+                        "40001",
+                        "query id was used in another namespace",
+                    ));
+                }
                 return if job.digest == digest {
                     Ok(job.view.clone())
                 } else {
@@ -590,7 +622,7 @@ impl Browser {
             }
         }
         let ctx = self
-            .context(&input.database, input.oid, input.revision, None)
+            .context(namespace, &input.database, input.oid, input.revision, None)
             .await?;
         let cancel = CancellationToken::new();
         let view = json!({"id":id,"status":"running","principal":ctx.database.config.owner,"database":input.database,"row_limit":browser_query::ROW_LIMIT,"byte_limit":browser_query::BYTE_LIMIT});
@@ -614,6 +646,7 @@ impl Browser {
                 id.into(),
                 Job {
                     digest,
+                    namespace: namespace.map(str::to_owned),
                     expires: input.issued_at + RETENTION_SECONDS + 30,
                     cancel: cancel.clone(),
                     view: view.clone(),
@@ -648,11 +681,12 @@ impl Browser {
         }
         Ok(view)
     }
-    fn job(&self, id: &str, cancel: bool) -> Result<Value> {
+    fn job(&self, id: &str, cancel: bool, namespace: Option<&str>) -> Result<Value> {
         let mut jobs = self.jobs.lock().unwrap();
         jobs.retain(|_, j| j.running || j.expires >= chrono::Utc::now().timestamp());
         let job = jobs
             .get_mut(id)
+            .filter(|j| namespace.is_none() || j.namespace.as_deref() == namespace)
             .ok_or_else(|| EngineError::new("42704", "query result missing or expired"))?;
         if cancel && job.running {
             job.cancel.cancel();

@@ -1,13 +1,13 @@
 {
-  "skill_revision": "1.1.6",
+  "skill_revision": "1.1.7",
   "library_contracts_revision": "1.1.2",
   "hash_algorithm": "sha256(sorted UTF-8 path + NUL + lowercase file sha256 + LF)",
   "library": {
     "version": "0.1.0",
     "files": {
       "Cargo.toml": "fc855329c9e1106f393f3843d6a6f2971daa7bc59dc10347b0a8e1cd07464132",
-      "src/client/management.rs": "b0dac71744c2501be389f024144ae404d6119224a1471ae4a872f65737302604",
-      "src/client/mod.rs": "5df8a6c8c0a1794025746b0e904bf673fb3c74e2b7b90b4253216ae9805c6a68",
+      "src/client/management.rs": "cea02ca17c581d470c8c4633313f1ab5d4acf65ff7f4d8d21dc40905d5e46bfa",
+      "src/client/mod.rs": "2cb73da67d198f41abd0d67cae30e91283c87c153df21a46f13c536c3dd2ba11",
       "src/client/query.rs": "4d01df1aec3f2f36ef2e652723cce41cb6ec7e85eb16d61b0214b4b0679e8b23",
       "src/handle/tests.rs": "dd522c21845466239d590e55439ef27805b2fce5dec618caf0a86b9d6a1fccd4",
       "src/handle.rs": "a6b46cebe54b6ba7126a9c14a7f6dd48efde321a3bcee11a614a7fc996135605",

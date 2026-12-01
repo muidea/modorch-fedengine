@@ -32,7 +32,8 @@
 
 进程内调用规则：
 
-- FedEnginePrincipal::authenticated(name, origin) 是宿主完成认证后的断言，名称须为配置用户，来源/名称非空、最多128字节且无控制字符。不能直接信任网络请求字段。
+- `FedEnginePrincipal::authenticated(name, origin)` 是宿主完成认证后的断言，名称须为配置用户，来源/名称非空、最多128字节且无控制字符。不能直接信任网络请求字段。
+- 动态租户登录账号与命名空间隔离：Facade 另导出 `FedEngineTenantPrincipal`、`FedEngineTenantPrincipalMutation`、`FedEngineTenantPrincipalReceipt`，用于动态维护带 `namespace` 约束与 `password_secret_ref` 的 PGWire 租户登录 principal，并在管理请求、虚拟库、凭据和元数据可见范围中强制租户命名空间边界（`FedEngineManagementClient` 默认按非命名空间范围提交 `namespace: None`）。
 - 管理 grant 默认全拒绝；source/database 精确匹配，allow_writes 单独授予。SQL 用户不自动成为管理员，operation 回执也核对来源范围；策略变更丢弃并重新绑定。
 - query_client/management_client 只绑定同 Bundle 已见证且完整 Ready 应用；每次调用/流读取检查 Ready 与代际。状态快照不是原子代际租约，应用级 Hub 不随代际失效，仍保持 FailFast，不开放热重启。
 - prepare(database, sql, parameter_types, cancel) 检查 CONNECT/Policy/能力；opaque Prepared 保存数据库 OID/版本和源版本，不允许改写。execute(prepared, values, cancel) 仅同 Client/Clone 使用；无多语句或可变会话，DDL 通过同一路径。

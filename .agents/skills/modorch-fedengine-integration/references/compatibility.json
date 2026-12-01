@@ -1,11 +1,11 @@
 {
-  "skill_revision": "1.1.7",
+  "skill_revision": "1.1.8",
   "library_contracts_revision": "1.1.2",
   "hash_algorithm": "sha256(sorted UTF-8 path + NUL + lowercase file sha256 + LF)",
   "library": {
     "version": "0.1.0",
     "files": {
-      "Cargo.toml": "fc855329c9e1106f393f3843d6a6f2971daa7bc59dc10347b0a8e1cd07464132",
+      "Cargo.toml": "4ad11c4611b4aa868a1fe105babf3421d9a24934bfef37f3ab2abe995eafbb8d",
       "src/client/management.rs": "cea02ca17c581d470c8c4633313f1ab5d4acf65ff7f4d8d21dc40905d5e46bfa",
       "src/client/mod.rs": "2cb73da67d198f41abd0d67cae30e91283c87c153df21a46f13c536c3dd2ba11",
       "src/client/query.rs": "4d01df1aec3f2f36ef2e652723cce41cb6ec7e85eb16d61b0214b4b0679e8b23",
@@ -14,12 +14,12 @@
       "src/lib.rs": "149d98aa89706eb4a4246072b2376dd39a97647e17af1e31fcd72047a247c0fb",
       "src/profile.rs": "6a58db0e254602ba6952d860522ddc3b40e1b49a337817ffdf0a63395cd326c7",
       "src/witness.rs": "b0d73084d99eb642f11c9246ea862b38ec776f810397d1188e78c0e5b35b8be3",
-      "README.md": "3669be3f4e36ac57ff5f36969cc8ad810023e387aaa5e175fd223c1150654be3"
+      "README.md": "9949c0362feaa95eca6c6b03cbd1d29d35944ad12dccdd65bd074ff7f1d31f4c"
     }
   },
   "framework": {
     "version": "0.0.3",
-    "source": "git+https://github.com/muidea/modorch-rs?rev=336ba20196044e1b81fb2ca297a18b5e258a5800#336ba20196044e1b81fb2ca297a18b5e258a5800",
+    "source": "git+https://github.com/muidea/modorch-rs?rev=4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6#4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6",
     "allowed_features": [
       "default",
       "runtime",
@@ -68,7 +68,7 @@
       "modorch-runtime/src/metrics.rs": "bdeb52271ece6a3930b2297c23b20c3d769781d4df15dfdd79f356083342a4fe",
       "modorch-runtime/src/supervision.rs": "00c5f6c9768410c10f051fa73b142adc580f18eb60eeaeb3234313709dc0d037",
       "modorch-scheduler/Cargo.toml": "b875c2c0575a3a06f7080720e65bac9a9567e06c4eb26a8a1060b05dfbd94763",
-      "modorch-scheduler/src/blocking.rs": "8648b4dcab441af9972b2822111c6015a25b3587db1fc3b857ce82a64ae92930",
+      "modorch-scheduler/src/blocking.rs": "740c19b744fd5a387f096a7e948cd2dfa6f5639062c71bbe3e0ef890094c42b3",
       "modorch-scheduler/src/lib.rs": "d7a88c46e92c1cb33dcfbd29b572e51a6da7da97242f12d7e7e53f9fdf51c453",
       "modorch-scheduler/src/resource_metrics.rs": "2291e615485a9f45e2aa065ca8b2b4a8372ffc9927f6768306b5fd39006dee45",
       "modorch/Cargo.toml": "a212a8daaa6bd80f994317ba44787cad057fe383ef9388259b1ba51e8029ceba",

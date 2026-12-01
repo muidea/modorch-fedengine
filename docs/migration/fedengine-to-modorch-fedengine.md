@@ -22,7 +22,7 @@
 
 ## Cargo 与宿主代码
 
-Modorch 统一使用 `version = "=0.0.3"` 和 Git rev `336ba20196044e1b81fb2ca297a18b5e258a5800`，不能把本地 path 和 Git 来源混用后仅凭版本字符串判作同一类型。宿主 `cargo metadata --locked` 应只有一个 modorch Package ID；同名版本不代表相同 Source。不要通过重命名依赖隐藏双版本。
+Modorch 统一使用 `version = "=0.0.3"` 和 Git rev `4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6`，不能把本地 path 和 Git 来源混用后仅凭版本字符串判作同一类型。宿主 `cargo metadata --locked` 应只有一个 modorch Package ID；同名版本不代表相同 Source。不要通过重命名依赖隐藏双版本。
 
 当前源码可用 Facade 的本地 path；Git 消费须先由维护者提交并推送包含该 Facade 的实际版本，再固定那个 revision。此前远程 HEAD 不能代表当前未提交工作树。所有包保留 `publish = false`，未宣称 crates.io 可用。
 

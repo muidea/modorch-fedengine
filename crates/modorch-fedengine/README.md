@@ -4,7 +4,7 @@ FedEngine 0.1.0 开发中的公开 Facade，在宿主持有的 Modorch-RS Applic
 
 `FedEngineBundle::new(config).register(&mut builder)` 仅校验配置、注册 Factory，返回实际组件 IDs、资源建议与只读 Handle。宿主显式选择组件、归并预算并 build/start 自己的唯一 Application，随后 observe；宿主保留配置、路径、密钥来源、Tokio、日志、信号和 checked shutdown 所有权。
 
-框架要求 `modorch = "=0.0.3"`，Git Source `https://github.com/muidea/modorch-rs`，revision `336ba20196044e1b81fb2ca297a18b5e258a5800`，必须与宿主解析为同一 Package ID。`FedEngineProfile` 支持 PgServer 和 ManagedServer（PG+HTTP、PG-only、HTTP-only）；EmbeddedCore 明确拒绝，受控 Query/Management Client 已提供，DDL 通过 QueryClient 沿用已有门禁。宿主负责认证 Principal 和显式管理授权；取消不证明原生工作退出。
+框架要求 `modorch = "=0.0.3"`，Git Source `https://github.com/muidea/modorch-rs`，revision `4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6`，必须与宿主解析为同一 Package ID。`FedEngineProfile` 支持 PgServer 和 ManagedServer（PG+HTTP、PG-only、HTTP-only）；EmbeddedCore 明确拒绝，受控 Query/Management Client 已提供，DDL 通过 QueryClient 沿用已有门禁。宿主负责认证 Principal 和显式管理授权；取消不证明原生工作退出。
 
 ```rust,no_run
 use modorch::{ApplicationBuilder, ComponentSelection, ExecutionResources};

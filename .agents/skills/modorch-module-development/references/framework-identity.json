@@ -44,13 +44,13 @@
       "modorch-runtime/src/metrics.rs": "bdeb52271ece6a3930b2297c23b20c3d769781d4df15dfdd79f356083342a4fe",
       "modorch-runtime/src/supervision.rs": "00c5f6c9768410c10f051fa73b142adc580f18eb60eeaeb3234313709dc0d037",
       "modorch-scheduler/Cargo.toml": "b875c2c0575a3a06f7080720e65bac9a9567e06c4eb26a8a1060b05dfbd94763",
-      "modorch-scheduler/src/blocking.rs": "8648b4dcab441af9972b2822111c6015a25b3587db1fc3b857ce82a64ae92930",
+      "modorch-scheduler/src/blocking.rs": "740c19b744fd5a387f096a7e948cd2dfa6f5639062c71bbe3e0ef890094c42b3",
       "modorch-scheduler/src/lib.rs": "d7a88c46e92c1cb33dcfbd29b572e51a6da7da97242f12d7e7e53f9fdf51c453",
       "modorch-scheduler/src/resource_metrics.rs": "2291e615485a9f45e2aa065ca8b2b4a8372ffc9927f6768306b5fd39006dee45",
       "modorch/Cargo.toml": "a212a8daaa6bd80f994317ba44787cad057fe383ef9388259b1ba51e8029ceba",
       "modorch/src/lib.rs": "4e238a4a19bc1c63d7210c28555ec2d63e7c6795ce32242b5d043ca333c08d79"
     },
-    "sha256": "3c3ddca614e910cef42cd34800364e2600609821f259c22f3a73f464f49e1971"
+    "sha256": "d199b66716828c8e98268f2e96e56d70e709a6926e008bd67b78304e77737b1c"
   },
   "required_features": [
     "runtime"

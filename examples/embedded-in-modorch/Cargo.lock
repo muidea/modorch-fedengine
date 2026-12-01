@@ -682,7 +682,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1275,7 +1275,7 @@ dependencies = [
 [[package]]
 name = "modorch"
 version = "0.0.3"
-source = "git+https://github.com/muidea/modorch-rs?rev=336ba20196044e1b81fb2ca297a18b5e258a5800#336ba20196044e1b81fb2ca297a18b5e258a5800"
+source = "git+https://github.com/muidea/modorch-rs?rev=4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6#4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6"
 dependencies = [
  "async-trait",
  "modorch-core",
@@ -1289,7 +1289,7 @@ dependencies = [
 [[package]]
 name = "modorch-core"
 version = "0.0.3"
-source = "git+https://github.com/muidea/modorch-rs?rev=336ba20196044e1b81fb2ca297a18b5e258a5800#336ba20196044e1b81fb2ca297a18b5e258a5800"
+source = "git+https://github.com/muidea/modorch-rs?rev=4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6#4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6"
 dependencies = [
  "semver",
  "serde_json",
@@ -1301,7 +1301,7 @@ dependencies = [
 [[package]]
 name = "modorch-eventhub"
 version = "0.0.3"
-source = "git+https://github.com/muidea/modorch-rs?rev=336ba20196044e1b81fb2ca297a18b5e258a5800#336ba20196044e1b81fb2ca297a18b5e258a5800"
+source = "git+https://github.com/muidea/modorch-rs?rev=4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6#4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1499,7 +1499,7 @@ dependencies = [
 [[package]]
 name = "modorch-observe"
 version = "0.0.3"
-source = "git+https://github.com/muidea/modorch-rs?rev=336ba20196044e1b81fb2ca297a18b5e258a5800#336ba20196044e1b81fb2ca297a18b5e258a5800"
+source = "git+https://github.com/muidea/modorch-rs?rev=4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6#4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6"
 dependencies = [
  "modorch-core",
  "modorch-runtime",
@@ -1508,7 +1508,7 @@ dependencies = [
 [[package]]
 name = "modorch-registry"
 version = "0.0.3"
-source = "git+https://github.com/muidea/modorch-rs?rev=336ba20196044e1b81fb2ca297a18b5e258a5800#336ba20196044e1b81fb2ca297a18b5e258a5800"
+source = "git+https://github.com/muidea/modorch-rs?rev=4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6#4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6"
 dependencies = [
  "modorch-core",
 ]
@@ -1516,7 +1516,7 @@ dependencies = [
 [[package]]
 name = "modorch-runtime"
 version = "0.0.3"
-source = "git+https://github.com/muidea/modorch-rs?rev=336ba20196044e1b81fb2ca297a18b5e258a5800#336ba20196044e1b81fb2ca297a18b5e258a5800"
+source = "git+https://github.com/muidea/modorch-rs?rev=4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6#4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1531,7 +1531,7 @@ dependencies = [
 [[package]]
 name = "modorch-scheduler"
 version = "0.0.3"
-source = "git+https://github.com/muidea/modorch-rs?rev=336ba20196044e1b81fb2ca297a18b5e258a5800#336ba20196044e1b81fb2ca297a18b5e258a5800"
+source = "git+https://github.com/muidea/modorch-rs?rev=4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6#4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6"
 dependencies = [
  "futures-util",
  "modorch-core",
@@ -2061,7 +2061,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

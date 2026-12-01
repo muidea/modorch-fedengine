@@ -1,6 +1,6 @@
 # FedEngine — 基于 Modorch-RS、PGWire 与 DuckDB 的联邦数据库引擎详细设计
 
-> 当前实现基线：Modorch-RS 0.0.3，固定 Git rev `336ba20196044e1b81fb2ca297a18b5e258a5800`。本文保留领域设计目标，当前公开业务库 API、已实现行为和发布边界分别以 [Facade/宿主说明](embedded-library.md)、[业务契约](../contracts/README.md)和 [0.1.0 交付说明](releases/0.1.0.md)为准；设计中的未来接口不作为可调用 API。
+> 当前实现基线：Modorch-RS 0.0.3，固定 Git rev `4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6`。本文保留领域设计目标，当前公开业务库 API、已实现行为和发布边界分别以 [Facade/宿主说明](embedded-library.md)、[业务契约](../contracts/README.md)和 [0.1.0 交付说明](releases/0.1.0.md)为准；设计中的未来接口不作为可调用 API。
 
 > **文档版本**：v1.1（设计草案，DDL 单数据源约束修订）\
 > **编写日期**：2026-11-02\

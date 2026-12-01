@@ -11,7 +11,7 @@
 ## 锁定依赖
 
 - `rust-toolchain.toml` 固定 Rust/Cargo 1.94.0，并声明 rustfmt、Clippy；edition 2024。Workspace 的 `rust-version = "1.94"` 是当前支持基线，尚未承诺更低版本；内部包统一 `publish = false`。
-- Modorch-RS Facade 0.0.3，通过 `https://github.com/muidea/modorch-rs` 固定源码 revision `336ba20196044e1b81fb2ca297a18b5e258a5800`，与 modorch-mqtt 使用同一 Git Source/Revision；匹配 Skill 1.0.7 / Contract 1.2.0。实际文件指纹由 managed skill preflight 核对。该版本为 GitHub Candidate 源码发布，不视为 crates.io 发布或完整生产认证。
+- Modorch-RS Facade 0.0.3，通过 `https://github.com/muidea/modorch-rs` 固定源码 revision `4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6`，与 modorch-mqtt 使用同一 Git Source/Revision；匹配 Skill 1.0.7 / Contract 1.2.0。实际文件指纹由 managed skill preflight 核对。该版本为 GitHub Candidate 源码发布，不视为 crates.io 发布或完整生产认证。
 - duckdb-rs 1.20000.1、核心 v2.0.0；pgwire 0.42.1；Cargo.lock 固定传递依赖。
 - 使用 duckdb-rs 官方 download-lib 特性获取对应原生库，避免每次编译庞大的 bundled C++。构建首次需要网络。
 

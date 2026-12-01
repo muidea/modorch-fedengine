@@ -12,7 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 RULE = re.compile(r"^## (FE-[A-Z]+-\d{3})$", re.MULTILINE)
-FRAMEWORK_REVISION = "4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6"
+FRAMEWORK_REVISION = "972f10c47086325d27373c54c808192ca61a5e45"
 
 
 def local_file(root, value):
@@ -63,7 +63,7 @@ def validate_mapping(root, mapping):
 def validate_links(root):
     paths = [root / "README.md", *sorted((root / "contracts").glob("*.md"))]
     for name in ["architecture/embedded-library-design.md", "migration/fedengine-to-modorch-fedengine.md",
-                 "integration/modorch-host.md", "integration/magicdatahub.md", "releases/0.1.0.md",
+                 "integration/modorch-host.md", "integration/magicdatahub.md", "releases/0.1.1.md",
                  "embedded-library.md", "configuration-ownership.md", "resource-lifecycle.md", "in-process-clients.md"]:
         paths.append(local_file(root, "docs/" + name))
     for path in paths:
@@ -113,7 +113,7 @@ def validate_metadata(root):
         raise ValueError("publication policy must remain explicit and disabled")
     framework = manifest["workspace"]["dependencies"]["modorch"]
     if (framework["version"], framework["rev"], framework["git"]) != (
-        "=0.0.3", FRAMEWORK_REVISION, "https://github.com/muidea/modorch-rs"
+        "=0.0.4", FRAMEWORK_REVISION, "https://github.com/muidea/modorch-rs"
     ):
         raise ValueError("framework dependency is not the agreed version/source")
     facade = tomllib.loads((root / "crates/modorch-fedengine/Cargo.toml").read_text())
@@ -124,10 +124,10 @@ def validate_metadata(root):
     release = package["metadata"]["modorch-fedengine"]
     if (release["contract-revision"], release["framework-version"], release["framework-revision"],
         release["status"], release["embedded-core"], release["public-clients"]) != (
-        "1.1.2", "0.0.3", FRAMEWORK_REVISION, "development", False, True
+        "1.1.2", "0.0.4", FRAMEWORK_REVISION, "development", False, True
     ):
         raise ValueError("release metadata overstates or mismatches current capabilities")
-    return {"package_version": workspace["version"], "framework_version": "0.0.3",
+    return {"package_version": workspace["version"], "framework_version": "0.0.4",
             "contract_revision": release["contract-revision"], "publication": "disabled"}
 
 

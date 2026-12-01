@@ -16,7 +16,7 @@ import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
-REVISION = "4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6"
+REVISION = "972f10c47086325d27373c54c808192ca61a5e45"
 
 
 def run(command, directory, environment):
@@ -155,8 +155,8 @@ def main():
         assert not {"fedengine", "fedengine-app", "modorch-fedengine-workspace", "modorch-fedengine-test-host"} & {package["name"] for package in metadata["packages"]}
         framework = [package for package in metadata["packages"] if package["name"] == "modorch"]
         assert len(framework) == 1
-        assert framework[0]["id"] == f"git+https://github.com/muidea/modorch-rs?rev={REVISION}#modorch@0.0.3"
-        print("Independent workspace / Facade-only consumer / unique Modorch 0.0.3: Passed", flush=True)
+        assert framework[0]["id"] == f"git+https://github.com/muidea/modorch-rs?rev={REVISION}#modorch@0.0.4"
+        print("Independent workspace / Facade-only consumer / unique Modorch 0.0.4: Passed", flush=True)
         run(["python3", str(ROOT / ".agents/skills/modorch-app-development/scripts/preflight.py"),
              "--manifest-path", str(manifest)], directory, environment)
         run(["python3", str(ROOT / ".agents/skills/modorch-fedengine-integration/scripts/preflight.py"),

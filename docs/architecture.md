@@ -1,6 +1,6 @@
 # 架构与生命周期
 
-默认应用显式启用五个 Initiator、四个 Module；关闭管理 HTTP 时省略 `management-api`；`source-manager` 仍负责静态配置源的 DDL 后刷新。其他 crate 是领域类型或适配库。组件使用 Modorch Facade 0.0.3，具体 Git revision 与源码指纹见[开发说明](development.md)。
+默认应用显式启用五个 Initiator、四个 Module；关闭管理 HTTP 时省略 `management-api`；`source-manager` 仍负责静态配置源的 DDL 后刷新。其他 crate 是领域类型或适配库。组件使用 Modorch Facade 0.0.4，具体 Git revision 与源码指纹见[开发说明](development.md)。
 
 `modorch-fedengine::FedEngineBundle` 可将同一组正式 Factory 注册到外部宿主的 Builder，返回实际组件 ID 和资源建议，不创建/启动第二个 Application，也不改变宿主预算或组件选择。Profile 将网络入口与内部 managed storage 分开；PgServer 可关闭 HTTP 而保留虚拟库，ManagedServer 可仅启用 HTTP，EmbeddedCore 明确拒绝。宿主在启动返回后关联只读 Handle，由它读取实际 Application 健康和各组件代际；非完整 Ready 时不暴露可用地址。开发测试宿主通过 `tests/support/host` 的 dev-dependency 复用同一 Bundle：从返回 ID 显式选择、应用资源建议、启动唯一 Application 并关联只读 Handle；配置、Runtime、日志、信号和退出由测试进程负责；所有正式服务统一由 magicDataHub 编排和部署，本库不交付服务程序/镜像。公开接口、配置校验与失败边界见[嵌入说明](embedded-library.md)。
 

@@ -1,6 +1,6 @@
 # 当前 Facade 接入规则
 
-适用 0.1.0 开发树，业务契约 1.1.2。正式服务统一由 magicDataHub 编排与部署，FedEngine 只交付库。`tests/support/host` 和开发 example 不得作为服务依赖；没有库级服务二进制或 Docker 镜像。完整签名从预检匹配的 Facade 源码/Rustdoc查询；下表不是未来 API 清单。
+适用 0.1.1 开发树，业务契约 1.1.2。正式服务统一由 magicDataHub 编排与部署，FedEngine 只交付库。`tests/support/host` 和开发 example 不得作为服务依赖；没有库级服务二进制或 Docker 镜像。完整签名从预检匹配的 Facade 源码/Rustdoc查询；下表不是未来 API 清单。
 
 | 接口 | 已实现行为 |
 |---|---|

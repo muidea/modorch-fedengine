@@ -1,8 +1,8 @@
-> Generated snapshot; source: contracts/README.md; source sha256: 72c08ffb6424bedd42565319b4b039478fa669cb67bd21022e7ee2f0748b31d1; revision 1.0.7. Do not edit.
+> Generated snapshot; source: contracts/README.md; source sha256: c7a39a123a7edd8316592f9bc2db14b9c3458adf88c85ac38ab457f3e0f271e4; revision 1.0.8. Do not edit.
 
 # 行为契约
 
-适用：modorch 0.0.3 开发树；revision 1.2.0。公开签名由源码/Rustdoc 维护，本文目录只定义可观察语义。
+适用：modorch 0.0.4 开发树；revision 1.2.0。公开签名由源码/Rustdoc 维护，本文目录只定义可观察语义。
 
 | 范围 | 契约 | 验证入口 |
 |---|---|---|

@@ -17,7 +17,7 @@ members = ["crates/*", "tests/support/host"]
 exclude = ["examples/embedded-in-modorch"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 rust-version = "1.94"
@@ -26,7 +26,7 @@ repository = "https://github.com/muidea/modorch-fedengine"
 homepage = "https://github.com/muidea/modorch-fedengine"
 
 [workspace.dependencies]
-modorch = { git = "https://github.com/muidea/modorch-rs", rev = "4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6", version = "=0.0.3" }
+modorch = { git = "https://github.com/muidea/modorch-rs", rev = "972f10c47086325d27373c54c808192ca61a5e45", version = "=0.0.4" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 async-trait = "0.1"
@@ -45,19 +45,19 @@ uuid = "1"
 rustls-pemfile = "2"
 tokio-rustls = "0.26"
 rand = "0.10"
-modorch-fedengine-core = { path = "crates/modorch-fedengine-core", version = "=0.1.0" }
-modorch-fedengine-contract = { path = "crates/modorch-fedengine-contract", version = "=0.1.0" }
-modorch-fedengine-datasource = { path = "crates/modorch-fedengine-datasource", version = "=0.1.0" }
-modorch-fedengine-ddl = { path = "crates/modorch-fedengine-ddl", version = "=0.1.0" }
-modorch-fedengine-policy = { path = "crates/modorch-fedengine-policy", version = "=0.1.0" }
-modorch-fedengine-catalog = { path = "crates/modorch-fedengine-catalog", version = "=0.1.0" }
-modorch-fedengine-duckdb = { path = "crates/modorch-fedengine-duckdb", version = "=0.1.0" }
-modorch-fedengine-query = { path = "crates/modorch-fedengine-query", version = "=0.1.0" }
-modorch-fedengine-pg-compat = { path = "crates/modorch-fedengine-pg-compat", version = "=0.1.0" }
-modorch-fedengine-pgwire = { path = "crates/modorch-fedengine-pgwire", version = "=0.1.0" }
-modorch-fedengine-test-host = { path = "tests/support/host", version = "=0.1.0" }
-modorch-fedengine-management = { path = "crates/modorch-fedengine-management", version = "=0.1.0" }
-modorch-fedengine = { path = "crates/modorch-fedengine", version = "=0.1.0" }
+modorch-fedengine-core = { path = "crates/modorch-fedengine-core", version = "=0.1.1" }
+modorch-fedengine-contract = { path = "crates/modorch-fedengine-contract", version = "=0.1.1" }
+modorch-fedengine-datasource = { path = "crates/modorch-fedengine-datasource", version = "=0.1.1" }
+modorch-fedengine-ddl = { path = "crates/modorch-fedengine-ddl", version = "=0.1.1" }
+modorch-fedengine-policy = { path = "crates/modorch-fedengine-policy", version = "=0.1.1" }
+modorch-fedengine-catalog = { path = "crates/modorch-fedengine-catalog", version = "=0.1.1" }
+modorch-fedengine-duckdb = { path = "crates/modorch-fedengine-duckdb", version = "=0.1.1" }
+modorch-fedengine-query = { path = "crates/modorch-fedengine-query", version = "=0.1.1" }
+modorch-fedengine-pg-compat = { path = "crates/modorch-fedengine-pg-compat", version = "=0.1.1" }
+modorch-fedengine-pgwire = { path = "crates/modorch-fedengine-pgwire", version = "=0.1.1" }
+modorch-fedengine-test-host = { path = "tests/support/host", version = "=0.1.1" }
+modorch-fedengine-management = { path = "crates/modorch-fedengine-management", version = "=0.1.1" }
+modorch-fedengine = { path = "crates/modorch-fedengine", version = "=0.1.1" }
 axum = "0.8"
 serde_json = "1"
 

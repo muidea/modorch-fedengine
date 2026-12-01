@@ -14,7 +14,7 @@
 
 ## 依赖、配置和入口
 
-所有库和三个应用应从同一个 Git Source/revision 解析 Modorch-RS 0.0.3，使用 `cargo metadata --locked` 验证唯一 Package ID。0.0.3 的不同 Source 仍是不同 Rust 类型；FedEngine Facade 的实际消费 revision 待当前代码提交后确定，不能填此前远程 HEAD 作为占位。
+所有库和三个应用应从同一个 Git Source/revision 解析 Modorch-RS 0.0.4，使用 `cargo metadata --locked` 验证唯一 Package ID。0.0.4 的不同 Source 仍是不同 Rust 类型；FedEngine Facade 的实际消费 revision 待当前代码提交后确定，不能填此前远程 HEAD 作为占位。
 
 每个独立运行应用分配独立管理文件、临时目录、端口、配置和凭据来源；即使进程不同也不共用可写 DuckDB 文件。相对路径规则和已有状态保留见[配置所有权](../configuration-ownership.md)。宿主对外服务需配置 TLS、认证和授权，管理 HTTP 的 Origin 检查不能替代管理员鉴权。
 

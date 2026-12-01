@@ -1,10 +1,10 @@
 ---
 name: modorch-fedengine-integration
-description: "在 Modorch 0.0.3 宿主中接入 modorch-fedengine Facade，处理 Bundle/Profile、宿主预算、路径和检查式退出时使用；含受控 Query/Management Client，不用于修改框架 Runtime 或使用未开放的 EmbeddedCore。"
+description: "在 Modorch 0.0.4 宿主中接入 modorch-fedengine Facade，处理 Bundle/Profile、宿主预算、路径和检查式退出时使用；含受控 Query/Management Client，不用于修改框架 Runtime 或使用未开放的 EmbeddedCore。"
 metadata:
-  compatibility: "Rust/Cargo 1.94、Python 3.11+；modorch-fedengine 0.1.0 开发源码与 Modorch 0.0.3 的匹配指纹"
-  version: "1.1.8"
-  framework-version: "0.0.3"
+  compatibility: "Rust/Cargo 1.94、Python 3.11+；modorch-fedengine 0.1.1 开发源码与 Modorch 0.0.4 的匹配指纹"
+  version: "1.1.9"
+  framework-version: "0.0.4"
   library-contracts-revision: "1.1.2"
 ---
 
@@ -20,7 +20,7 @@ metadata:
 python3 scripts/preflight.py --manifest-path /absolute/host/Cargo.toml
 ```
 
-预检使用 locked/offline Cargo metadata，检查唯一 Modorch 0.0.3 Git Source/revision、实际 Feature 子集/逐文件框架指纹、Facade 0.1.0 的源码指纹。快照位于[兼容身份](references/compatibility.json)。缺缓存、源码/版本不匹配时报告 Blocked/NotRun，不改写快照绕过。匹配新实现须先验证接口和契约，再更新 Skill 版本及受控快照。
+预检使用 locked/offline Cargo metadata，检查唯一 Modorch 0.0.4 Git Source/revision、实际 Feature 子集/逐文件框架指纹、Facade 0.1.1 的源码指纹。快照位于[兼容身份](references/compatibility.json)。缺缓存、源码/版本不匹配时报告 Blocked/NotRun，不改写快照绕过。匹配新实现须先验证接口和契约，再更新 Skill 版本及受控快照。
 
 ## 接入流程
 

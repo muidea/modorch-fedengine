@@ -1,6 +1,6 @@
 # 独立 Modorch 宿主样例
 
-本目录是独立 Cargo workspace，带自己的 `Cargo.lock` 和 Rust 1.94.0 工具链。业务依赖只有公开的 `modorch-fedengine` Facade；Modorch 固定为 0.0.3 的同一 Git revision，不依赖 `modorch-fedengine-test-host`、根测试包或根包的测试依赖。
+本目录是独立 Cargo workspace，带自己的 `Cargo.lock` 和 Rust 1.94.0 工具链。业务依赖只有公开的 `modorch-fedengine` Facade；Modorch 固定为 0.0.4 的同一 Git revision，不依赖 `modorch-fedengine-test-host`、根测试包或根包的测试依赖。
 
 宿主加载配置，以明确的绝对基目录固定文件路径，注册 Bundle，从返回的实际 ID 显式选择，应用资源建议，build/start 唯一 Application，关联只读 Handle，再等待信号或应用故障并检查式退出。示例没有安装日志 Subscriber；需要日志时由宿主自行安装。启动错误保留原始 `StartupError`；StopIncomplete 时保留 Runtime 并重试，Forced 回执以失败退出。
 

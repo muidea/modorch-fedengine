@@ -11,13 +11,13 @@
 ## 锁定依赖
 
 - `rust-toolchain.toml` 固定 Rust/Cargo 1.94.0，并声明 rustfmt、Clippy；edition 2024。Workspace 的 `rust-version = "1.94"` 是当前支持基线，尚未承诺更低版本；内部包统一 `publish = false`。
-- Modorch-RS Facade 0.0.3，通过 `https://github.com/muidea/modorch-rs` 固定源码 revision `4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6`，与 modorch-mqtt 使用同一 Git Source/Revision；匹配 Skill 1.0.7 / Contract 1.2.0。实际文件指纹由 managed skill preflight 核对。该版本为 GitHub Candidate 源码发布，不视为 crates.io 发布或完整生产认证。
+- Modorch-RS Facade 0.0.4，通过 `https://github.com/muidea/modorch-rs` 固定源码 revision `972f10c47086325d27373c54c808192ca61a5e45`，与 modorch-mqtt 使用同一 Git Source/Revision；匹配 Skill 1.0.7 / Contract 1.2.0。实际文件指纹由 managed skill preflight 核对。该版本为 GitHub Candidate 源码发布，不视为 crates.io 发布或完整生产认证。
 - duckdb-rs 1.20000.1、核心 v2.0.0；pgwire 0.42.1；Cargo.lock 固定传递依赖。
 - 使用 duckdb-rs 官方 download-lib 特性获取对应原生库，避免每次编译庞大的 bundled C++。构建首次需要网络。
 
 本地和 CI 均由 Cargo 获取锁定的 Modorch Git 源码，不要求同级 Modorch checkout。不要替换为未经验证的同名 crate；本地联合开发如需 path override，必须统一覆盖相同 Git 源并重新核对解析后的 Package ID、版本与指纹。Linux 动态库位于 `target/duckdb-download/<triple>/v2.0.0/libduckdb.so`；宿主发布时需携带该库并设置加载路径。所有服务及镜像统一由 magicDataHub 编排交付，本库不提供服务 Dockerfile。
 
-Modorch 0.0.3 的 Topic Name / Filter 采用 MQTT 3.1.1/5.0 语义，`:id` 是字面量，单层通配为 `+`。FedEngine 的 `query/execute/v1`、`catalog/control/v1`、`policy/authorize/v1` 和 `management/control/v1` 均使用精确订阅，不扩大匹配范围；Destination、Request 结果等待、受管任务、ServiceLease 和检查式排空仍按既有组件契约运行。
+Modorch 0.0.4 的 Topic Name / Filter 采用 MQTT 3.1.1/5.0 语义，`:id` 是字面量，单层通配为 `+`。FedEngine 的 `query/execute/v1`、`catalog/control/v1`、`policy/authorize/v1` 和 `management/control/v1` 均使用精确订阅，不扩大匹配范围；Destination、Request 结果等待、受管任务、ServiceLease 和检查式排空仍按既有组件契约运行。
 
 ## 目录与测试归属
 
@@ -202,4 +202,4 @@ cargo test --locked --test organization -- --ignored --nocapture --test-threads=
 
 ## 业务库契约与发布准备
 
-[业务契约](../contracts/README.md)以稳定 ID 对应测试映射，`check-library-contracts.py` 默认只做静态检查，明确输出 execution_status=NotRun；`--run local`、`--run external` 才逐条核对实际测试成功行，不依据通过总数认定覆盖。原生 PG/MySQL 用例和测试注入 Restart 单独标明范围。发布与包元数据见[0.1.0 交付边界](releases/0.1.0.md)，所有包保留 publish=false。
+[业务契约](../contracts/README.md)以稳定 ID 对应测试映射，`check-library-contracts.py` 默认只做静态检查，明确输出 execution_status=NotRun；`--run local`、`--run external` 才逐条核对实际测试成功行，不依据通过总数认定覆盖。原生 PG/MySQL 用例和测试注入 Restart 单独标明范围。发布与包元数据见[0.1.1 交付边界](releases/0.1.1.md)，所有包保留 publish=false。

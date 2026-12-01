@@ -1,8 +1,8 @@
-> Generated snapshot; source: docs/guides/application.md; source sha256: 5d73dbfac697be81aad919773072c1b23778422ff889d6e02110b528dfdaadb8; revision 1.0.7. Do not edit.
+> Generated snapshot; source: docs/guides/application.md; source sha256: 304bda061ba1671aa920657dbf01b0725784f8b5c456433e17f017ebda90fa97; revision 1.0.8. Do not edit.
 
 # 装配和运行应用
 
-> Applies to: modorch 0.0.3 开发树，按框架指纹匹配
+> Applies to: modorch 0.0.4 开发树，按框架指纹匹配
 > Capability status: Verified（仅本次验证（源码定位：`../validation/2026-11-06/release-0.0.3/README.md`；从匹配框架源码查询）列出的命令与 Linux / Rust 1.94 范围）
 > Last validated: 2026-11-06；本地日志，远程 CI NotRun
 

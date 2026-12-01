@@ -1,4 +1,4 @@
-//! Register FedEngine in an existing Modorch 0.0.3 application.
+//! Register FedEngine in an existing Modorch 0.0.4 application.
 //!
 //! The host owns configuration loading, paths, credentials, Tokio, logging,
 //! component selection, budgets and checked shutdown. Registration creates only
@@ -104,7 +104,7 @@ impl FedEngineBundle {
     /// EmbeddedCore returns FedEngineError::UnsupportedProfile. Validation and
     /// duplicate identities retain their underlying FrameworkError.
     /// Configuration/resource-demand errors occur before registering any factory.
-    /// A duplicate component can fail after partial registration: Modorch 0.0.3
+    /// A duplicate component can fail after partial registration: Modorch 0.0.4
     /// has no registration transaction or rollback. On any registration error,
     /// discard this builder and reconstruct the host composition; do not start a
     /// partially registered application. A second bundle in the same builder is

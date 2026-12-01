@@ -27,17 +27,17 @@ class PreflightIdentityTests(unittest.TestCase):
         self.facade = root / "modorch-fedengine"
         self.metadata = {
             "packages": [
-                {"name": "modorch-fedengine", "version": "0.1.0",
+                {"name": "modorch-fedengine", "version": "0.1.1",
                  "manifest_path": str(self.facade / "Cargo.toml")},
-                {"name": "modorch", "version": "0.0.3", "source": "agreed-git-source",
+                {"name": "modorch", "version": "0.0.4", "source": "agreed-git-source",
                  "id": "framework", "manifest_path": str(root / "modorch/Cargo.toml")},
             ],
             "resolve": {"nodes": [{"id": "framework", "features": ["runtime"]}]},
         }
         self.snapshot = {
             "skill_revision": "1.0.0", "library_contracts_revision": "1.0.0",
-            "library": {"version": "0.1.0", "files": preflight.source_files(self.facade, readme=True)},
-            "framework": {"version": "0.0.3", "source": "agreed-git-source",
+            "library": {"version": "0.1.1", "files": preflight.source_files(self.facade, readme=True)},
+            "framework": {"version": "0.0.4", "source": "agreed-git-source",
                           "packages": ["modorch"], "allowed_features": ["runtime"],
                           "files": preflight.source_files(root / "modorch", "modorch/")},
         }

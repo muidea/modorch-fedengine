@@ -2,13 +2,13 @@
 
 基于 [详细设计 v1.1](docs/FedEngine_详细设计文档_v1.1.md) 的 可嵌入式 Rust 联邦 SQL 业务库。仓库为 [`muidea/modorch-fedengine`](https://github.com/muidea/modorch-fedengine)，Git 地址为 `git@github.com:muidea/modorch-fedengine.git`；对外 Facade 为 `modorch-fedengine`，内部组件统一使用 `modorch-fedengine-*` 命名。使用 Modorch-RS 管理组件、PGWire 提供 PostgreSQL 协议子集，DuckDB 负责本地计算及 PostgreSQL/MySQL 远端访问。
 
-外部 Modorch 0.0.3 宿主可通过 `FedEngineBundle` 纯注册组件，用 Profile 选择 PGWire/管理 HTTP，再显式配置预算并启动自己的 Application。只读 Handle 经宿主关联后观察真实健康、代际、指标及可用端口。接入步骤和当前接口边界见[嵌入现有 Modorch 应用](docs/embedded-library.md)。后续所有服务由 `magicDataHub` 项目统一编排，负责 Application、配置、预算、日志、信号和部署。本库不交付独立服务二进制或 Docker 镜像。
+外部 Modorch 0.0.4 宿主可通过 `FedEngineBundle` 纯注册组件，用 Profile 选择 PGWire/管理 HTTP，再显式配置预算并启动自己的 Application。只读 Handle 经宿主关联后观察真实健康、代际、指标及可用端口。接入步骤和当前接口边界见[嵌入现有 Modorch 应用](docs/embedded-library.md)。后续所有服务由 `magicDataHub` 项目统一编排，负责 Application、配置、预算、日志、信号和部署。本库不交付独立服务二进制或 Docker 镜像。
 
 [独立宿主样例](examples/embedded-in-modorch/README.md)附带自己的 manifest/锁文件；`python3 scripts/test-embedded-host.py` 从仓库外临时目录编译运行，只通过公开 Facade 验证 PG/HTTP、组件选择和失败排空。
 
 ## 本地库验证
 
-需要 Rust 1.94.0（由 `rust-toolchain.toml` 固定）和 C/C++ 运行库。Modorch-RS Facade 0.0.3 通过固定 Git revision 获取，无需同级源码目录；与 modorch-mqtt 使用同一框架来源。准确依赖和指纹见 [开发说明](docs/development.md)。
+需要 Rust 1.94.0（由 `rust-toolchain.toml` 固定）和 C/C++ 运行库。Modorch-RS Facade 0.0.4 通过固定 Git revision 获取，无需同级源码目录；与 modorch-mqtt 使用同一框架来源。准确依赖和指纹见 [开发说明](docs/development.md)。
 
 ```sh
 cargo check --workspace --locked
@@ -60,7 +60,7 @@ scripts/test-federation.sh
 
 - [业务库分层](docs/architecture/embedded-library-design.md)、[宿主接入](docs/integration/modorch-host.md)
 - [迁移与现有数据保护](docs/migration/fedengine-to-modorch-fedengine.md)
-- [业务库契约](contracts/README.md)、[0.1.0 交付与发布边界](docs/releases/0.1.0.md)
+- [业务库契约](contracts/README.md)、[0.1.1 交付与发布边界](docs/releases/0.1.1.md)
 - [magicDataHub 接入方案与待验收边界](docs/integration/magicdatahub.md)
 - [架构与生命周期](docs/architecture.md)
 - [数据源与 Schema 在线管理方案](docs/datasource-management.md)、[管理 API 与调用示例](docs/management-api.md)

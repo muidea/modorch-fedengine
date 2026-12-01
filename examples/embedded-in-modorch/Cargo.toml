@@ -1,6 +1,6 @@
 [package]
 name = "embedded-in-modorch"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
@@ -11,7 +11,7 @@ publish = false
 resolver = "3"
 
 [dependencies]
-modorch = { git = "https://github.com/muidea/modorch-rs", rev = "4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6", version = "=0.0.3" }
+modorch = { git = "https://github.com/muidea/modorch-rs", rev = "972f10c47086325d27373c54c808192ca61a5e45", version = "=0.0.4" }
 modorch-fedengine = { path = "../../crates/modorch-fedengine" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util", "sync"] }
 

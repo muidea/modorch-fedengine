@@ -1,6 +1,6 @@
 # FedEngine 业务库契约
 
-适用 `modorch-fedengine` 0.1.0 开发树；契约 revision **1.1.2**。Modorch-RS 固定 0.0.3 / `4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6`，框架契约 1.2.0。此目录定义当前可观察行为；公开签名以 [Facade Rustdoc 源码](../crates/modorch-fedengine/src/lib.rs)为准，不将设计草案视为已实现 API。
+适用 `modorch-fedengine` 0.1.1 开发树；契约 revision **1.1.2**。Modorch-RS 固定 0.0.4 / `972f10c47086325d27373c54c808192ca61a5e45`，框架契约 1.2.0。此目录定义当前可观察行为；公开签名以 [Facade Rustdoc 源码](../crates/modorch-fedengine/src/lib.rs)为准，不将设计草案视为已实现 API。
 
 | 契约 | 范围 |
 |---|---|
@@ -24,4 +24,4 @@ python3 scripts/check-library-contracts.py --run external
 
 脚本静态通过只输出 `execution_status: NotRun`。`--run` 失败、缺少已映射测试的成功行或输出被截断均不能判定 Passed。真实远端证据由 `scripts/test-federation.sh` 创建并清理专用 PG/MySQL 容器；其结果单列，不用本地测试数量推断远端已通过。它会创建/删除一次性库和表，不能改成业务 DSN。
 
-契约 ID 不得静默复用为相反语义。改变公开行为时同时更新实现、测试、映射、正式文档和 Skill 兼容指纹；历史工作记录留在外部核对清单，临时输出不归档。发布边界见[0.1.0 交付说明](../docs/releases/0.1.0.md)。
+契约 ID 不得静默复用为相反语义。改变公开行为时同时更新实现、测试、映射、正式文档和 Skill 兼容指纹；历史工作记录留在外部核对清单，临时输出不归档。发布边界见[0.1.1 交付说明](../docs/releases/0.1.1.md)。

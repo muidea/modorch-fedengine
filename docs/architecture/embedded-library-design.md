@@ -1,6 +1,6 @@
 # FedEngine 嵌入式业务库架构
 
-本文件描述 0.1.0 开发树已经实现的业务库边界。公开接口来自 `crates/modorch-fedengine`，框架固定 Modorch-RS 0.0.3；行为规范见[业务库契约](../../contracts/README.md)。协议、SQL 和管理能力沿用现有实现，不因库化重新实现。受控 [Query/Management Client](../in-process-clients.md) 已开放；EmbeddedCore 和任意热重启策略尚未开放。
+本文件描述 0.1.1 开发树已经实现的业务库边界。公开接口来自 `crates/modorch-fedengine`，框架固定 Modorch-RS 0.0.4；行为规范见[业务库契约](../../contracts/README.md)。协议、SQL 和管理能力沿用现有实现，不因库化重新实现。受控 [Query/Management Client](../in-process-clients.md) 已开放；EmbeddedCore 和任意热重启策略尚未开放。
 
 ## 分层与所有权
 
@@ -24,7 +24,7 @@ Profile 只决定入口，不暗改 managed storage。默认 PgServer 开 PGWire
 
 ## 观测、失败和排空
 
-框架 0.0.3 的组件钩子不能证明整个 Application 已 Ready。宿主在 start 返回后调用 observe，关联真实 Application ID；Handle 保守地汇总所选组件与应用健康，保留真实代际、历史失败、StopIncomplete/Forced，并隐藏非 Ready 的地址。地址/状态/指标是独立快照，不保证下一次连接一定成功。
+框架 0.0.4 的组件钩子不能证明整个 Application 已 Ready。宿主在 start 返回后调用 observe，关联真实 Application ID；Handle 保守地汇总所选组件与应用健康，保留真实代际、历史失败、StopIncomplete/Forced，并隐藏非 Ready 的地址。地址/状态/指标是独立快照，不保证下一次连接一定成功。
 
 启动失败保留 source、cleanup 和清理 handle。运行结束无论主因如何都进行 checked shutdown；StopIncomplete 保留资源和 Runtime 并重试，Forced 保留异常回执。取消和结果可读均不等于真实工作退出。同步扩展调用无法保证即时中断，也不能因超时自动重放写入。实际资源证据见[资源契约](../resource-lifecycle.md)。
 

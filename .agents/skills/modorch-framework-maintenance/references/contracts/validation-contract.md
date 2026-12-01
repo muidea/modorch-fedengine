@@ -1,4 +1,4 @@
-> Generated snapshot; source: contracts/validation-contract.md; source sha256: 6f55f93bf1b38c0e92855eb6d7a6aea491856983aeff0e5c50050f23fd8bfbad; revision 1.0.7. Do not edit.
+> Generated snapshot; source: contracts/validation-contract.md; source sha256: 6f55f93bf1b38c0e92855eb6d7a6aea491856983aeff0e5c50050f23fd8bfbad; revision 1.0.8. Do not edit.
 
 # Validation Contract
 

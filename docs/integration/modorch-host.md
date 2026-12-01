@@ -1,6 +1,6 @@
 # 在 Modorch 宿主中接入 FedEngine
 
-实际可运行的消费者位于[独立 workspace](../../examples/embedded-in-modorch/README.md)，只依赖公开 Facade、同源 Modorch 和宿主 Tokio。它已经涵盖 PG+HTTP、PG-only、HTTP-only；单个 Application 内还注册宿主 Probe。这里的步骤适用于当前 0.1.0 开发树，接口与[业务库契约](../../contracts/README.md)一致。
+实际可运行的消费者位于[独立 workspace](../../examples/embedded-in-modorch/README.md)，只依赖公开 Facade、同源 Modorch 和宿主 Tokio。它已经涵盖 PG+HTTP、PG-only、HTTP-only；单个 Application 内还注册宿主 Probe。这里的步骤适用于当前 0.1.1 开发树，接口与[业务库契约](../../contracts/README.md)一致。
 
 ## 依赖与配置
 
@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-modorch = { git = "https://github.com/muidea/modorch-rs", rev = "4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6", version = "=0.0.3" }
+modorch = { git = "https://github.com/muidea/modorch-rs", rev = "972f10c47086325d27373c54c808192ca61a5e45", version = "=0.0.4" }
 modorch-fedengine = { path = "../modorch-fedengine/crates/modorch-fedengine" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 ```

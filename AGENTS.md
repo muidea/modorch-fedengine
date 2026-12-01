@@ -18,7 +18,7 @@
 
 ## 业务库接口与宿主接入
 
-公开接口和行为以 `crates/modorch-fedengine` Rustdoc 与 [业务库契约](contracts/README.md) 为准；外部接入使用项目托管的 `modorch-fedengine-integration` Skill，并运行其 preflight 核对实际 Facade/框架指纹。当前 EmbeddedCore 明确拒绝，受控 Query/Management Client 已开放，DDL 沿用 QueryClient；身份与授权见 [进程内 Client](docs/in-process-clients.md)；设计稿中的未来接口不得当作可调用实现。修改行为时同步契约、测试映射、正式说明与匹配的 Skill。只运行静态检查不能报告运行验收通过，发布边界见 [0.1.0 交付说明](docs/releases/0.1.0.md)。
+公开接口和行为以 `crates/modorch-fedengine` Rustdoc 与 [业务库契约](contracts/README.md) 为准；外部接入使用项目托管的 `modorch-fedengine-integration` Skill，并运行其 preflight 核对实际 Facade/框架指纹。当前 EmbeddedCore 明确拒绝，受控 Query/Management Client 已开放，DDL 沿用 QueryClient；身份与授权见 [进程内 Client](docs/in-process-clients.md)；设计稿中的未来接口不得当作可调用实现。修改行为时同步契约、测试映射、正式说明与匹配的 Skill。只运行静态检查不能报告运行验收通过，发布边界见 [0.1.1 交付说明](docs/releases/0.1.1.md)。
 
 ## 库与服务编排边界
 

@@ -1,6 +1,6 @@
 {
   "compatible_versions": [
-    "0.0.3"
+    "0.0.4"
   ],
   "contracts_revision": "1.2.0",
   "features": [
@@ -11,49 +11,49 @@
     "config-toml",
     "observability"
   ],
-  "framework_version": "0.0.3",
+  "framework_version": "0.0.4",
   "hash_algorithm": "sha256(sorted UTF-8 path + NUL + lowercase file sha256 + LF)",
   "identity": {
     "files": {
       "modorch-config/Cargo.toml": "ac64d9635f40fe5d6ec37839d3ccab34585442d19a6a4e1469cd4619f861dad5",
-      "modorch-config/src/lib.rs": "1a4373907de9b058040b7c09f4766b7668bdb04eaa2480512719bd99018439da",
+      "modorch-config/src/lib.rs": "794803a69b526bda4343d6bd5561c35dc1fd5126fda0561f5fe27f7f3391a575",
       "modorch-core/Cargo.toml": "068f2fc96c229303b159347d1d1f95d57babecbca58bfaabc6e51e1b7296f959",
-      "modorch-core/src/failure.rs": "84f02bb8d8a66e38c88bc47c56b0eda83e794f3760c0050910464a8ecb517eab",
-      "modorch-core/src/lib.rs": "e0bc1f51a8d8953c93668f450ad4db20171eca800ea250840f65d36518307083",
-      "modorch-core/src/operation.rs": "e7c6f4254fca497f95f1ec1b588a95fbfbb00a790eac4f9214a6c614b6c26a70",
+      "modorch-core/src/failure.rs": "fccd07abf80cc9c2c481fc1f3321da568047708d7bd1108ce12c9d4588368d7b",
+      "modorch-core/src/lib.rs": "5a23c5475c7853e819eb285d9d03b8079edf7ada12317c79e45daf418ef78e8f",
+      "modorch-core/src/operation.rs": "74ac993a1f9c5c570706431640029e8f9912446240c56a444437d263cdf57bee",
       "modorch-eventhub/Cargo.toml": "c0bb9d348adc2ec3d90feb9b6273b75b9915dadfb2bdfb43bada889f7e17ebbc",
-      "modorch-eventhub/src/admission.rs": "0a27cc526d3a1bbf5cc1b31401cda210f12fd1837254fe4aed69946e521d9a57",
+      "modorch-eventhub/src/admission.rs": "6ea7b5fe35441cf4d78c89c3c26f23f5912d4d1977309f50ff407feb51e9f649",
       "modorch-eventhub/src/lanes.rs": "7ed73fac039bfd12d3d5eefd38574dfacf0e5d81044bacf402968f70eceacbf4",
-      "modorch-eventhub/src/lib.rs": "b60bcb9e3f34b94f33f8f6ce2d1cdd3d0485536b75c4ccc250f8ea4a57725dea",
-      "modorch-eventhub/src/limits.rs": "bfab89967159e2efa66d308da8484e19e591e5db126fdebd51b4eb7ca7ea2543",
-      "modorch-eventhub/src/metrics.rs": "b4a44a58c26ba04565879bc1c1ad7c918aea5dd9dbabefa5c917fb70300a2f3e",
-      "modorch-eventhub/src/request.rs": "cce3e4821a1554092943cd88fcbcbdea225d2e6c934bc64b0af4982e184fa6e7",
+      "modorch-eventhub/src/lib.rs": "c6d2f0da9226d52998b8c563cf25da91d63ffdef2158f86c7a1b31791784c0c4",
+      "modorch-eventhub/src/limits.rs": "aae47bde0278cb33c72e287691f1b30786b41edfabff0b5a78cebfbd52db0ca8",
+      "modorch-eventhub/src/metrics.rs": "3315fc9800a8924245ce56bf0ffe7b802a4c306e5e09d888226b74caf8ffad3b",
+      "modorch-eventhub/src/request.rs": "98b07863fb6f8dd363cf0c0ee856a1e21918f3d47cd11fc639c6084b99dd4d5b",
       "modorch-eventhub/src/routing.rs": "9d30565e6960d942840ce80498c607cb87b166c3a0234b7355eb21eead40ad3b",
       "modorch-eventhub/src/topic.rs": "448d7636f3057c0666af43376e01eb9460855b1d814768c947d83eb6949e5f17",
-      "modorch-eventhub/src/types.rs": "653bf25e075d16ccd45dbe74335cdba55e3037aef04dbd01118bb22bdd79e054",
+      "modorch-eventhub/src/types.rs": "4c548eb61ea628da9948886423795ee89d841ff54df6152a52c792bd630a53a8",
       "modorch-eventhub/src/waitgraph.rs": "1f91caadca46ef7bb1a45475342fd6c8cc7f96ce87939cac9bb9f3438e46bfd2",
-      "modorch-eventhub/src/workers.rs": "5f52494fb51e7d642b59ca732bb657fd5d508427eeb4f8097ece8c1e7dabd9ef",
+      "modorch-eventhub/src/workers.rs": "6e8f3453b2a99c4b31c332a4925fdb38f5760abb90093f4acd5cc5a4130bdd38",
       "modorch-observe/Cargo.toml": "3f4077684d7dc1dd0addb39cf723f23b38b843ae30ba634d8238eb529659b003",
-      "modorch-observe/src/lib.rs": "0ca127f2d1afd8b71dc198221da7107d4703761dd34e85e88e07545da9056592",
+      "modorch-observe/src/lib.rs": "e75ec49d6a11cf64021bc070a85be4ba23721a49646ec47c0bab846d7ccde4e1",
       "modorch-registry/Cargo.toml": "c8cf97ec3440af80b3cf48607b3934f674aaf357205aab295dc2e8ab27a6aaa6",
-      "modorch-registry/src/lib.rs": "a4993a194c3f0cfd6ccaea222fcc26853a9983e80995dfd126cd84a16d8fd341",
-      "modorch-registry/src/services.rs": "ca6e8ec7709f0c6f290dfcee2703e6f82dbf8348f09faba41b375ac7efc5e7c4",
+      "modorch-registry/src/lib.rs": "15876c33a54010269a7f7be210e8b96208611bd075ba3f59f7af0d81e8835887",
+      "modorch-registry/src/services.rs": "52b2ef4c8d2ad7b2652a6589d3ce8183d33fef2f97612ed452702a46b7dd95ba",
       "modorch-runtime/Cargo.toml": "f53fc46daae8085f0b495f2627a176123bc08053beebbb74af7da37ad6651c9d",
-      "modorch-runtime/src/component.rs": "9ac543eaa97e9b72546d259c89f1d30ad95be92a4c888578f1d2f40c8134d2af",
-      "modorch-runtime/src/lib.rs": "962878a54053f6da64e7129b96b300bf4da1d601f91ce7d14675b3614589668f",
-      "modorch-runtime/src/metrics.rs": "bdeb52271ece6a3930b2297c23b20c3d769781d4df15dfdd79f356083342a4fe",
-      "modorch-runtime/src/supervision.rs": "00c5f6c9768410c10f051fa73b142adc580f18eb60eeaeb3234313709dc0d037",
+      "modorch-runtime/src/component.rs": "292d2aa749e0f1c74a0d73c9728012a0a2a6dda52a761bb7838773eee16de251",
+      "modorch-runtime/src/lib.rs": "14c2720d1a43d6c8e3b4760ba940077950c677a1f9c2dab80067d0df6cb1a44e",
+      "modorch-runtime/src/metrics.rs": "cff0ebee51b1c83eeba53546f70258401b39191b27894fccd91d3e1a0b6b917b",
+      "modorch-runtime/src/supervision.rs": "f3edfa96bb9d36aeeac7023f1ae79ad1ba96bf98f7f7034a45d7a10ba3346d2e",
       "modorch-scheduler/Cargo.toml": "b875c2c0575a3a06f7080720e65bac9a9567e06c4eb26a8a1060b05dfbd94763",
-      "modorch-scheduler/src/blocking.rs": "740c19b744fd5a387f096a7e948cd2dfa6f5639062c71bbe3e0ef890094c42b3",
-      "modorch-scheduler/src/lib.rs": "d7a88c46e92c1cb33dcfbd29b572e51a6da7da97242f12d7e7e53f9fdf51c453",
-      "modorch-scheduler/src/resource_metrics.rs": "2291e615485a9f45e2aa065ca8b2b4a8372ffc9927f6768306b5fd39006dee45",
+      "modorch-scheduler/src/blocking.rs": "81aa5b20e7062b8f88c861bd5161f4b89ae0b935393942dac75c67cdb3052c11",
+      "modorch-scheduler/src/lib.rs": "f77b46378949aa019db08f16c441a378db6a23c626415086a913f32ef34d97aa",
+      "modorch-scheduler/src/resource_metrics.rs": "c1a02c40c54f8fd3a2bcb8fefd85820291e5a53bf5ecc18568a7dde8a4827c67",
       "modorch/Cargo.toml": "a212a8daaa6bd80f994317ba44787cad057fe383ef9388259b1ba51e8029ceba",
-      "modorch/src/lib.rs": "4e238a4a19bc1c63d7210c28555ec2d63e7c6795ce32242b5d043ca333c08d79"
+      "modorch/src/lib.rs": "34dc4823c804477cf1a21ff09d4048bb1e5b363b3bc1689f9bd992f58e4c511d"
     },
-    "sha256": "d199b66716828c8e98268f2e96e56d70e709a6926e008bd67b78304e77737b1c"
+    "sha256": "c08ac09f8beb796b4feb08dfe39a80cf9e9a8efad360cff6cc0f2f2d448e2eb7"
   },
   "required_features": [
     "runtime"
   ],
-  "skill_revision": "1.0.7"
+  "skill_revision": "1.0.8"
 }

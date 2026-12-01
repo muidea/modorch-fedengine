@@ -5,7 +5,7 @@
 开发阶段约束：按当前版本直接设计存储、接口和 DTO，不新增历史迁移、旧格式回退、历史回填或兼容分支，也不保留带 `_v1`..`_v5`、`_scoped_v1`..`_scoped_v4` 等历史阶段版本号的冗余扩展函数名。配置缺省值、来源能力未知值、当前版本的幂等初始化、运行中失败保留及稳定对象身份不属于历史数据兼容；继续保留。已有运行实例的升级备份与匹配回退仍须执行，不能借本约束丢弃当前管理状态或凭据。
 
 架构与安全红线：
-- **纯可嵌入库边界**：严禁引入子进程采集（如 `--metadata-scanner-worker`）或覆写宿主全局进程配额；所有阻塞 I/O、资源预算与启停受 Modorch-RS 0.0.3 `TaskScheduler` / `blocking_io` / `FedEngineBundle` 控制，不新增独立 `.duckdb` 账本或审计文件（统一落在唯一 `_fedengine` 库）；`FedEngineBundle::new`/`register` 保持零 I/O 副作用。
+- **纯可嵌入库边界**：严禁引入子进程采集（如 `--metadata-scanner-worker`）或覆写宿主全局进程配额；所有阻塞 I/O、资源预算与启停受 Modorch-RS 0.0.4 `TaskScheduler` / `blocking_io` / `FedEngineBundle` 控制，不新增独立 `.duckdb` 账本或审计文件（统一落在唯一 `_fedengine` 库）；`FedEngineBundle::new`/`register` 保持零 I/O 副作用。
 - **扩展加载边界**：核心仅接纳 5 个定制 `*_scanner.duckdb_extension` 连接器扩展（`postgres_scanner`、`mysql_scanner`、`oracle_scanner`、`sqlserver_scanner`、`odbc_catalog_scanner`）。当前开发阶段显式允许 `allow_unsigned_extensions = true` 以加载自编定制扩展，同时继续关闭 `autoload`/`autoinstall` 并强制 `manifest.json` 路径约束与 SHA-256 校验；生产发布前须切换为扩展验签或静态编入定制 `libduckdb`。所有内部扩展函数均在 `modorch-fedengine-ddl` 白名单外显式封堵。
 
 ## 1. 参考采用与实施顺序

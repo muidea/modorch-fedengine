@@ -15,8 +15,8 @@ categories = ["database", "network-programming"]
 [package.metadata.modorch-fedengine]
 status = "development"
 contract-revision = "1.1.2"
-framework-version = "0.0.3"
-framework-revision = "4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6"
+framework-version = "0.0.4"
+framework-revision = "972f10c47086325d27373c54c808192ca61a5e45"
 embedded-core = false
 public-clients = true
 

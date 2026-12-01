@@ -1,6 +1,6 @@
 # 嵌入现有 Modorch 应用
 
-`crates/modorch-fedengine` 提供对外 Facade `modorch_fedengine`，使用与宿主相同的 Modorch-RS 0.0.3 Git Source/revision（见[开发说明](development.md)）。当前交付包括纯工厂注册、Profile、只读 Handle；开发测试宿主复用同一 Bundle，内部组件统一为 `modorch-fedengine-*`，固定组件 ID 保持原值；尚未发布到 crates.io。
+`crates/modorch-fedengine` 提供对外 Facade `modorch_fedengine`，使用与宿主相同的 Modorch-RS 0.0.4 Git Source/revision（见[开发说明](development.md)）。当前交付包括纯工厂注册、Profile、只读 Handle；开发测试宿主复用同一 Bundle，内部组件统一为 `modorch-fedengine-*`，固定组件 ID 保持原值；尚未发布到 crates.io。
 
 ## 已实现的公共接口
 
@@ -27,7 +27,7 @@ Bundle 不持有 `ApplicationHandle`，不创建 Application/EventHub/Tokio Runt
 
 ```toml
 [dependencies]
-modorch = { git = "https://github.com/muidea/modorch-rs", rev = "4ae5f3589306f5ec2f4b9c5a2f37a3c3c074b8b6", version = "=0.0.3" }
+modorch = { git = "https://github.com/muidea/modorch-rs", rev = "972f10c47086325d27373c54c808192ca61a5e45", version = "=0.0.4" }
 modorch-fedengine = { path = "../modorch-fedengine/crates/modorch-fedengine" }
 ```
 
@@ -69,7 +69,7 @@ Git 引用必须固定到包含该 Facade 的实际提交；本文实现尚未�
 
 ## 只读观测与代际
 
-0.0.3 的组件 Context 不提供最终 Application 健康视图，因此 Handle 不从 `ready` 或 `activate_ingress` 钩子推断整体 Ready。宿主在启动返回后调用一次 `registered.observe(&app)`，启动前取得的 Handle 克隆也会共享这次关联；同一 Application 重复关联幂等。Bundle 的 `duckdb-instance` 仅增加透明生命周期转发和实际 Application ID 见证，不新增组件、Hub、任务或 Runtime。
+0.0.4 的组件 Context 不提供最终 Application 健康视图，因此 Handle 不从 `ready` 或 `activate_ingress` 钩子推断整体 Ready。宿主在启动返回后调用一次 `registered.observe(&app)`，启动前取得的 Handle 克隆也会共享这次关联；同一 Application 重复关联幂等。Bundle 的 `duckdb-instance` 仅增加透明生命周期转发和实际 Application ID 见证，不新增组件、Hub、任务或 Runtime。
 
 - 关联前为 `FedEngineObservation::Unobserved`，Ready 为 false、可用地址为 None；不把未知状态猜成未启用或失败。
 - 关联后从 ApplicationHandle 按需读取实际健康。未选择为 NotSelected，部分选择为 PartialSelection；仅完整选择且整个 Application 与全部 Profile 组件 Ready 时报告 Ready。
@@ -85,7 +85,7 @@ Handle 私下保留关联的 Application 引用以读取实时健康，但不暴
 
 组件 ID 固定，因此一个 Application 仅支持一个 FedEngine。第二个 Bundle 或宿主的同名同角色组件会返回 `FedEngineError::Framework(FrameworkError::DuplicateComponent(...))`，保留实际冲突 `ComponentRef`。此前未发布接口的 FrameworkResult 现由 FedEngineError 包装，新增类型化 UnsupportedProfile；不添加双格式或旧接口回退。
 
-Modorch 0.0.3 的 Builder 没有已注册 ID 查询和注册回滚接口，重复 ID 可能在前序 Factory 已注册后才被发现。**register 返回错误后，宿主必须丢弃该 Builder 并重建整个组合，不得继续 build/start 部分注册的结果。** 跨 Application 实例应使用各自的状态文件、临时目录和端口，不能通过更换组件名共用同一状态库。实例 setup 会拒绝同进程中管理文件的重复占用；占用与实际连接一起保留，正常排空或完成启动补偿后才释放。
+Modorch 0.0.4 的 Builder 没有已注册 ID 查询和注册回滚接口，重复 ID 可能在前序 Factory 已注册后才被发现。**register 返回错误后，宿主必须丢弃该 Builder 并重建整个组合，不得继续 build/start 部分注册的结果。** 跨 Application 实例应使用各自的状态文件、临时目录和端口，不能通过更换组件名共用同一状态库。实例 setup 会拒绝同进程中管理文件的重复占用；占用与实际连接一起保留，正常排空或完成启动补偿后才释放。
 
 ## 开发测试宿主
 
@@ -99,7 +99,7 @@ Modorch 0.0.3 的 Builder 没有已注册 ID 查询和注册回滚接口，重�
 
 ## 可复用验证与当前边界
 
-[独立宿主样例](../examples/embedded-in-modorch/README.md)提供单独 workspace/锁文件的可运行消费者。根目录执行 `python3 scripts/test-embedded-host.py` 会复制样例到仓库外临时目录，只通过公开 Facade 接入，检查唯一 Modorch 0.0.3 与宿主所有权，并运行 6 项外部消费者契约、2 项宿主路径准备测试及真实二进制信号/失败/不同工作目录冒烟。它单独执行 fmt/Clippy/test/doc，不包含在根 `cargo test --workspace` 内；CI 已添加专门步骤。
+[独立宿主样例](../examples/embedded-in-modorch/README.md)提供单独 workspace/锁文件的可运行消费者。根目录执行 `python3 scripts/test-embedded-host.py` 会复制样例到仓库外临时目录，只通过公开 Facade 接入，检查唯一 Modorch 0.0.4 与宿主所有权，并运行 6 项外部消费者契约、2 项宿主路径准备测试及真实二进制信号/失败/不同工作目录冒烟。它单独执行 fmt/Clippy/test/doc，不包含在根 `cargo test --workspace` 内；CI 已添加专门步骤。
 
 ```sh
 cargo test --test bundle --locked
@@ -117,4 +117,4 @@ cargo test -p modorch-fedengine --lib --locked
 
 ## 契约与交付入口
 
-当前分层见[业务库架构](architecture/embedded-library-design.md)，完整宿主步骤见[modorch-host](integration/modorch-host.md)，名称/API/路径对照见[迁移说明](migration/fedengine-to-modorch-fedengine.md)。[业务契约](../contracts/README.md)及其测试映射区分静态映射和真实执行；[发布说明](releases/0.1.0.md)明确源码分发与未发布状态。magicDataHub 的未交付组合项见[接入边界](integration/magicdatahub.md)。
+当前分层见[业务库架构](architecture/embedded-library-design.md)，完整宿主步骤见[modorch-host](integration/modorch-host.md)，名称/API/路径对照见[迁移说明](migration/fedengine-to-modorch-fedengine.md)。[业务契约](../contracts/README.md)及其测试映射区分静态映射和真实执行；[发布说明](releases/0.1.1.md)明确源码分发与未发布状态。magicDataHub 的未交付组合项见[接入边界](integration/magicdatahub.md)。

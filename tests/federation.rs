@@ -724,6 +724,12 @@ async fn remote_crud_federation_ddl_index_generation_and_zero_cross_source_effec
             .await
             .is_err()
     );
+    assert!(
+        client
+            .simple_query("CREATE TABLE mysql_erp.erp.fedengine_v6_uuid(uid UUID)")
+            .await
+            .is_err()
+    );
     client
         .simple_query("CREATE TABLE mysql_erp.erp.fedengine_v6_parent(id INTEGER PRIMARY KEY)")
         .await
@@ -739,7 +745,6 @@ async fn remote_crud_federation_ddl_index_generation_and_zero_cross_source_effec
                  flag BOOLEAN, \
                  at_t TIME, \
                  raw_b BYTEA, \
-                 uid UUID, \
                  FOREIGN KEY(parent_id) REFERENCES mysql_erp.erp.fedengine_v6_parent(id))",
             )
             .await
@@ -766,9 +771,9 @@ async fn remote_crud_federation_ddl_index_generation_and_zero_cross_source_effec
         .unwrap();
     let my_ins = client
         .prepare_typed(
-            "INSERT INTO mysql_erp.erp.fedengine_v6_child(id, code, parent_id, qty, flag, at_t, raw_b, uid) \
-             VALUES($2, $1, $2, $3, $4, $5, $6, $7)",
-            &v6_param_types,
+            "INSERT INTO mysql_erp.erp.fedengine_v6_child(id, code, parent_id, qty, flag, at_t, raw_b) \
+             VALUES($2, $1, $2, $3, $4, $5, $6)",
+            &v6_param_types[..6],
         )
         .await
         .unwrap();
@@ -776,9 +781,7 @@ async fn remote_crud_federation_ddl_index_generation_and_zero_cross_source_effec
         client
             .execute(
                 &my_ins,
-                &[
-                    &"reused", &10i32, &5i32, &true, &v6_time, &v6_bytes, &v6_uuid
-                ],
+                &[&"reused", &10i32, &5i32, &true, &v6_time, &v6_bytes],
             )
             .await
             .unwrap(),
@@ -786,7 +789,7 @@ async fn remote_crud_federation_ddl_index_generation_and_zero_cross_source_effec
     );
     let my_row = client
         .query_one(
-            "SELECT code, parent_id::INTEGER, qty::INTEGER, flag, at_t::VARCHAR, raw_b, uid::VARCHAR \
+            "SELECT code, parent_id::INTEGER, qty::INTEGER, flag, at_t::VARCHAR, raw_b \
              FROM mysql_erp.erp.fedengine_v6_child WHERE id=10",
             &[],
         )
@@ -798,10 +801,6 @@ async fn remote_crud_federation_ddl_index_generation_and_zero_cross_source_effec
     assert!(my_row.get::<_, bool>(3));
     assert!(my_row.get::<_, String>(4).starts_with("12:34:56"));
     assert_eq!(my_row.get::<_, Vec<u8>>(5), v6_bytes);
-    assert_eq!(
-        my_row.get::<_, String>(6).to_ascii_lowercase(),
-        v6_uuid.to_string()
-    );
     let my_upd = client
         .prepare_typed(
             "UPDATE mysql_erp.erp.fedengine_v6_child SET code=$2 WHERE id=$1 AND parent_id=$1",

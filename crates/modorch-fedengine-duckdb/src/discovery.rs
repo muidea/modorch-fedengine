@@ -15,6 +15,11 @@ pub(super) fn discover(
 ) -> Result<Vec<DatabaseCandidate>> {
     connection.validate()?;
     control::load_extension(conn, config, connection.kind)?;
+    if connection.kind.is_mysql_family()
+        && let Err(err) = conn.execute_batch("SET mysql_skip_network_calibration=true")
+    {
+        tracing::debug!(error = %err, "mysql_skip_network_calibration option unavailable");
+    }
     let alias = "__discovery";
     let attach = |database: Option<&str>| -> Result<()> {
         if cancel.is_cancelled() {

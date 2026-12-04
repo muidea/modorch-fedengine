@@ -448,9 +448,11 @@ fn mysql_queries(
         "NULL"
     };
     let check_join = if checks {
-        "LEFT JOIN information_schema.check_constraints cc ON cc.constraint_schema=x.constraint_schema AND cc.constraint_name=x.constraint_name"
+        format!(
+            "LEFT JOIN information_schema.check_constraints cc ON cc.constraint_schema=x.constraint_schema AND cc.constraint_name=x.constraint_name AND cc.constraint_schema IN ({condition})"
+        )
     } else {
-        ""
+        String::new()
     };
     let check_expr = if checks { "cc.check_clause" } else { "NULL" };
     let expression = if expressions { "s.expression" } else { "NULL" };
@@ -487,7 +489,7 @@ fn mysql_queries(
         (
             "constraints",
             format!(
-                "SELECT x.table_schema,x.table_name,CAST(JSON_OBJECT('name',x.constraint_name,'kind',CASE x.constraint_type WHEN 'PRIMARY KEY' THEN 'p' WHEN 'UNIQUE' THEN 'u' WHEN 'FOREIGN KEY' THEN 'f' WHEN 'CHECK' THEN 'c' END,'backing_index',CASE WHEN x.constraint_type IN ('PRIMARY KEY','UNIQUE') THEN x.constraint_name ELSE rc.unique_constraint_name END,'_definition',{check_expr},'position',k.ordinal_position,'column',k.column_name,'referenced_schema',k.referenced_table_schema,'referenced_table',k.referenced_table_name,'referenced_column',k.referenced_column_name,'on_update',rc.update_rule,'on_delete',rc.delete_rule,'match_type',rc.match_option) AS CHAR) FROM information_schema.table_constraints x LEFT JOIN information_schema.key_column_usage k ON k.constraint_schema=x.constraint_schema AND k.table_name=x.table_name AND k.constraint_name=x.constraint_name LEFT JOIN information_schema.referential_constraints rc ON rc.constraint_schema=x.constraint_schema AND rc.table_name=x.table_name AND rc.constraint_name=x.constraint_name {check_join} WHERE x.table_schema IN ({condition}) AND x.constraint_type IN ('PRIMARY KEY','UNIQUE','FOREIGN KEY','CHECK') ORDER BY 1,2,x.constraint_name,k.ordinal_position"
+                "SELECT x.table_schema,x.table_name,CAST(JSON_OBJECT('name',x.constraint_name,'kind',CASE x.constraint_type WHEN 'PRIMARY KEY' THEN 'p' WHEN 'UNIQUE' THEN 'u' WHEN 'FOREIGN KEY' THEN 'f' WHEN 'CHECK' THEN 'c' END,'backing_index',CASE WHEN x.constraint_type IN ('PRIMARY KEY','UNIQUE') THEN x.constraint_name ELSE rc.unique_constraint_name END,'_definition',{check_expr},'position',k.ordinal_position,'column',k.column_name,'referenced_schema',k.referenced_table_schema,'referenced_table',k.referenced_table_name,'referenced_column',k.referenced_column_name,'on_update',rc.update_rule,'on_delete',rc.delete_rule,'match_type',rc.match_option) AS CHAR) FROM information_schema.table_constraints x LEFT JOIN information_schema.key_column_usage k ON k.constraint_schema=x.constraint_schema AND k.table_schema=x.table_schema AND k.table_name=x.table_name AND k.constraint_name=x.constraint_name AND k.constraint_schema IN ({condition}) AND k.table_schema IN ({condition}) LEFT JOIN information_schema.referential_constraints rc ON rc.constraint_schema=x.constraint_schema AND rc.table_name=x.table_name AND rc.constraint_name=x.constraint_name AND rc.constraint_schema IN ({condition}) {check_join} WHERE x.table_schema IN ({condition}) AND x.constraint_type IN ('PRIMARY KEY','UNIQUE','FOREIGN KEY','CHECK') ORDER BY 1,2,x.constraint_name,k.ordinal_position"
             ),
         ),
         (
@@ -1968,5 +1970,34 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.sqlstate, "55000");
+    }
+
+    #[test]
+    fn mysql_constraint_query_pushes_schema_scope_into_left_joins() {
+        let with_checks = mysql_queries(true, true, true, true, "'app','erp'");
+        let constraints_with_checks = &with_checks
+            .iter()
+            .find(|(k, _)| *k == "constraints")
+            .unwrap()
+            .1;
+        assert!(constraints_with_checks.contains(
+            "LEFT JOIN information_schema.key_column_usage k ON k.constraint_schema=x.constraint_schema AND k.table_schema=x.table_schema AND k.table_name=x.table_name AND k.constraint_name=x.constraint_name AND k.constraint_schema IN ('app','erp') AND k.table_schema IN ('app','erp')"
+        ));
+        assert!(constraints_with_checks.contains(
+            "LEFT JOIN information_schema.referential_constraints rc ON rc.constraint_schema=x.constraint_schema AND rc.table_name=x.table_name AND rc.constraint_name=x.constraint_name AND rc.constraint_schema IN ('app','erp')"
+        ));
+        assert!(constraints_with_checks.contains(
+            "LEFT JOIN information_schema.check_constraints cc ON cc.constraint_schema=x.constraint_schema AND cc.constraint_name=x.constraint_name AND cc.constraint_schema IN ('app','erp')"
+        ));
+
+        let without_checks = mysql_queries(false, false, false, false, "'app','erp'");
+        let constraints_without_checks = &without_checks
+            .iter()
+            .find(|(k, _)| *k == "constraints")
+            .unwrap()
+            .1;
+        assert!(!constraints_without_checks.contains("check_constraints"));
+        assert!(constraints_without_checks.contains("AND k.constraint_schema IN ('app','erp')"));
+        assert!(constraints_without_checks.contains("AND rc.constraint_schema IN ('app','erp')"));
     }
 }

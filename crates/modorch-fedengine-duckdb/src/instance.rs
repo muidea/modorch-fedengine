@@ -208,6 +208,8 @@ mod tests {
             };
             crate::control::load_extension(&conn, &config, kind).unwrap();
         }
+        conn.execute_batch("SET mysql_skip_network_calibration=true")
+            .unwrap();
         let mut odbc_loaded = Vec::new();
         for logical in ["oracle", "sqlserver", "odbc_catalog"] {
             let module = crate::extensions::extension_module_name(logical);

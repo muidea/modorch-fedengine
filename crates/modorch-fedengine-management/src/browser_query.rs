@@ -28,10 +28,21 @@ pub(crate) struct ResultColumn {
     type_modifier: i32,
 }
 struct ReadOnly;
+fn is_show_timezone_statement(s: &Statement) -> bool {
+    let Statement::ShowVariable { variable } = s else {
+        return false;
+    };
+    let name = variable
+        .iter()
+        .map(|i| i.value.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(".");
+    matches!(name.as_str(), "time.zone" | "timezone")
+}
 impl Visitor for ReadOnly {
     type Break = EngineError;
     fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<Self::Break> {
-        if !matches!(s, Statement::Query(_)) {
+        if !matches!(s, Statement::Query(_)) && !is_show_timezone_statement(s) {
             return ControlFlow::Break(EngineError::unsupported(
                 "SQL debugger accepts one read-only query",
             ));
@@ -81,8 +92,25 @@ pub(crate) async fn execute(
     timezone: modorch_fedengine_pg_compat::SessionTimeZone,
 ) -> Result<QueryResult> {
     read_only(&sql)?;
-    let _guard = CancelOnDrop(cancel.clone());
     let started = Instant::now();
+    if let Ok(statements) = modorch_fedengine_ddl::Analyzer::parse(&sql)
+        && statements.len() == 1
+        && is_show_timezone_statement(&statements[0])
+    {
+        return Ok(QueryResult {
+            columns: vec![ResultColumn {
+                name: "TimeZone".into(),
+                type_name: "Text".into(),
+                type_oid: 25,
+                type_modifier: -1,
+            }],
+            rows: vec![vec![Some(timezone.display)]],
+            notices: vec![],
+            truncated: false,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+    let _guard = CancelOnDrop(cancel.clone());
     let deadline = started + timeout;
     let mut settings = std::collections::BTreeMap::new();
     if !timezone.is_utc {
@@ -263,6 +291,8 @@ mod tests {
             "WITH x AS (SELECT 1) SELECT * FROM x",
             "SELECT 'DELETE'",
             "VALUES (1)",
+            "SHOW TIME ZONE",
+            "SHOW timezone",
         ] {
             read_only(sql).unwrap();
         }

@@ -94,6 +94,25 @@ pub(super) fn normalized_mutation_source_state(
     map_sqlstate(candidate)
 }
 
+fn is_scanner_dictionary_metadata_stage(stage: &str) -> bool {
+    matches!(
+        stage,
+        "source_objects"
+            | "source_locks"
+            | "source_table"
+            | "source_triggers"
+            | "source_policies"
+            | "source_mviews"
+            | "source_references"
+            | "source_columns"
+            | "source_charset"
+            | "source_constraints"
+            | "source_indexes"
+            | "source_index_columns"
+            | "source_index_objects"
+    )
+}
+
 pub(super) fn map_status_failure(
     status: &str,
     sqlstate: &str,
@@ -103,6 +122,23 @@ pub(super) fn map_status_failure(
 ) -> EngineError {
     let unknown = !matches!(status, "CONFIRMED_NOT_EXECUTED" | "CONFIRMED_ROLLED_BACK");
     let source = decode_source_error(source_error_json).ok().flatten();
+    if status == "CONFIRMED_NOT_EXECUTED"
+        && sqlstate == "42501"
+        && is_scanner_dictionary_metadata_stage(stage)
+        && let Some(ref src) = source
+        && src.product.eq_ignore_ascii_case("oracle")
+        && (src.code == "942" || src.state == "42S02")
+    {
+        let raw_detail = if src.message.is_empty() {
+            default_msg
+        } else {
+            src.message.as_str()
+        };
+        let msg = format!(
+            "source mutation dictionary view privilege denied: {raw_detail} (stage: {stage})"
+        );
+        return EngineError::new("42501", msg);
+    }
     let state = normalized_mutation_source_state(source.as_ref(), sqlstate);
     let detail = source
         .as_ref()
@@ -123,7 +159,7 @@ pub(super) fn returning_oid_to_pg_type(oid: i64, mysql: bool) -> Result<PgType> 
         20 => Ok(PgType::Int8),
         21 => Ok(PgType::Int2),
         23 => Ok(PgType::Int4),
-        1700 if !mysql => Ok(PgType::Numeric),
+        1700 => Ok(PgType::Numeric),
         2950 if !mysql => Ok(PgType::Uuid),
         _ => Err(EngineError::unsupported(
             "returned identifier column type is unsupported",
@@ -171,6 +207,7 @@ pub(super) fn parse_returning_descriptor(
         .ok_or_else(|| EngineError::unsupported("returned column OID is unavailable"))?;
     let pg = returning_oid_to_pg_type(oid, mysql)?;
     if pg == PgType::Numeric {
+        let max_prec = if mysql { 20 } else { 18 };
         let typmod = col
             .get("pg_type")
             .and_then(|t| t.get("typmod"))
@@ -182,14 +219,14 @@ pub(super) fn parse_returning_descriptor(
             let raw = tm - 4;
             let prec = raw >> 16;
             let scale = raw & 0xffff;
-            if raw < 0 || scale != 0 || !(1..=18).contains(&prec) {
+            if raw < 0 || scale != 0 || !(1..=max_prec).contains(&prec) {
                 return Err(EngineError::unsupported(
                     "returned identifier column type is unsupported",
                 ));
             }
         } else if let Some(prec) = col.get("precision").and_then(|v| v.as_i64()) {
             let scale = col.get("scale").and_then(|v| v.as_i64()).unwrap_or(0);
-            if scale != 0 || !(1..=18).contains(&prec) {
+            if scale != 0 || !(1..=max_prec).contains(&prec) {
                 return Err(EngineError::unsupported(
                     "returned identifier column type is unsupported",
                 ));
@@ -1032,7 +1069,35 @@ mod tests {
             returning_oid_to_pg_type(1700, false).unwrap(),
             PgType::Numeric
         );
-        assert!(returning_oid_to_pg_type(1700, true).is_err());
+        assert_eq!(
+            returning_oid_to_pg_type(1700, true).unwrap(),
+            PgType::Numeric
+        );
+
+        let desc_mysql_ubigint =
+            r#"{"columns":[{"name":"id","data_type":"DECIMAL","precision":20,"scale":0}]}"#;
+        assert_eq!(
+            parse_returning_descriptor(desc_mysql_ubigint, "id", true).unwrap(),
+            ("id".into(), 1700, PgType::Numeric)
+        );
+        assert!(
+            parse_returning_descriptor(
+                r#"{"columns":[{"name":"id","data_type":"DECIMAL","precision":21,"scale":0}]}"#,
+                "id",
+                true
+            )
+            .is_err()
+        );
+
+        let perm_err = map_status_failure(
+            "CONFIRMED_NOT_EXECUTED",
+            "42501",
+            "source_constraints",
+            r#"{"product":"oracle","state":"42S02","code":"942","message":"ORA-00942: table or view does not exist"}"#,
+            "permission denied",
+        );
+        assert_eq!(perm_err.sqlstate, "42501");
+        assert!(perm_err.message.contains("ORA-00942"));
 
         let valid_typmod = (10i64 << 16) + 4;
         let desc_ok = format!(

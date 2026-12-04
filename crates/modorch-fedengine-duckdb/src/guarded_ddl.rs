@@ -138,8 +138,13 @@ pub(super) fn build_guarded_ddl_sql(
             "VARCHAR",
         );
         extra.push_str(&format!("query_sql := {q}, "));
-        let constraints = plan
-            .constraints
+        let effective_constraints: Vec<&DdlConstraintSpec> = if !plan.constraints.is_empty() {
+            plan.constraints.iter().collect()
+        } else {
+            plan.constraint.iter().collect()
+        };
+        let check_node_ty = "STRUCT(kind VARCHAR, column_name VARCHAR, op VARCHAR, value_kind VARCHAR, \"values\" VARCHAR[], children INTEGER[])";
+        let constraints = effective_constraints
             .iter()
             .map(|c| {
                 let name = push_param(duckdb::types::Value::Text(c.name.clone()), "VARCHAR");
@@ -176,14 +181,54 @@ pub(super) fn build_guarded_ddl_sql(
                     duckdb::types::Value::Text(c.check_value.clone()),
                     "VARCHAR",
                 );
+                let od = push_param(
+                    duckdb::types::Value::Text(c.on_delete.clone()),
+                    "VARCHAR",
+                );
+                let ou = push_param(
+                    duckdb::types::Value::Text(c.on_update.clone()),
+                    "VARCHAR",
+                );
+                let cnodes = c
+                    .check_nodes
+                    .iter()
+                    .map(|node| {
+                        let nk = push_param(duckdb::types::Value::Text(node.kind.clone()), "VARCHAR");
+                        let ncn = push_param(
+                            duckdb::types::Value::Text(node.column_name.clone()),
+                            "VARCHAR",
+                        );
+                        let nop = push_param(duckdb::types::Value::Text(node.op.clone()), "VARCHAR");
+                        let nvk = push_param(
+                            duckdb::types::Value::Text(node.value_kind.clone()),
+                            "VARCHAR",
+                        );
+                        let nvals = node
+                            .values
+                            .iter()
+                            .map(|val| push_param(duckdb::types::Value::Text(val.clone()), "VARCHAR"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let nch = node
+                            .children
+                            .iter()
+                            .map(|idx| push_param(duckdb::types::Value::Int(*idx), "INTEGER"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(
+                            "struct_pack(kind := {nk}, column_name := {ncn}, op := {nop}, value_kind := {nvk}, \"values\" := CAST([{nvals}] AS VARCHAR[]), children := CAST([{nch}] AS INTEGER[]))"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 format!(
-                    "struct_pack(name := {name}, kind := {kind}, columns := CAST([{cols}] AS VARCHAR[]), reference_schema := {rs}, reference_table := {rt}, reference_columns := CAST([{rcols}] AS VARCHAR[]), check_column := {cc}, check_operator := {co}, check_value := {cv})"
+                    "struct_pack(name := {name}, kind := {kind}, columns := CAST([{cols}] AS VARCHAR[]), reference_schema := {rs}, reference_table := {rt}, reference_columns := CAST([{rcols}] AS VARCHAR[]), check_column := {cc}, check_operator := {co}, check_value := {cv}, on_delete := {od}, on_update := {ou}, check_nodes := CAST([{cnodes}] AS {check_node_ty}[]))"
                 )
             })
             .collect::<Vec<_>>()
             .join(", ");
         extra.push_str(&format!(
-            "constraints := CAST([{constraints}] AS STRUCT(name VARCHAR, kind VARCHAR, columns VARCHAR[], reference_schema VARCHAR, reference_table VARCHAR, reference_columns VARCHAR[], check_column VARCHAR, check_operator VARCHAR, check_value VARCHAR)[]), "
+            "constraints := CAST([{constraints}] AS STRUCT(name VARCHAR, kind VARCHAR, columns VARCHAR[], reference_schema VARCHAR, reference_table VARCHAR, reference_columns VARCHAR[], check_column VARCHAR, check_operator VARCHAR, check_value VARCHAR, on_delete VARCHAR, on_update VARCHAR, check_nodes {check_node_ty}[])[]), "
         ));
     }
     let columns = plan
@@ -207,8 +252,9 @@ pub(super) fn build_guarded_ddl_sql(
                 );
                 let pk = push_param(duckdb::types::Value::Boolean(col.primary_key), "BOOLEAN");
                 let uq = push_param(duckdb::types::Value::Boolean(col.unique), "BOOLEAN");
+                let id = push_param(duckdb::types::Value::Boolean(col.identity), "BOOLEAN");
                 format!(
-                    "struct_pack(name := {n}, type := {t}, length := {l}, \"precision\" := {p}, scale := {s}, not_null := {nn}, default_kind := {dk}, default_value := {dv}, primary_key := {pk}, \"unique\" := {uq})"
+                    "struct_pack(name := {n}, type := {t}, length := {l}, \"precision\" := {p}, scale := {s}, not_null := {nn}, default_kind := {dk}, default_value := {dv}, primary_key := {pk}, \"unique\" := {uq}, identity := {id})"
                 )
             } else if v == 5 {
                 let p = push_param(duckdb::types::Value::Int(col.precision), "INTEGER");
@@ -228,8 +274,19 @@ pub(super) fn build_guarded_ddl_sql(
         .map(|k| push_param(duckdb::types::Value::Text(k.clone()), "VARCHAR"))
         .collect::<Vec<_>>()
         .join(", ");
+    let tail_extra = if v == 6 {
+        let orders = plan
+            .key_orders
+            .iter()
+            .map(|o| push_param(duckdb::types::Value::Text(o.clone()), "VARCHAR"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(", key_orders := CAST([{orders}] AS VARCHAR[])")
+    } else {
+        String::new()
+    };
     let col_ty = if v == 6 {
-        "STRUCT(name VARCHAR, type VARCHAR, length INTEGER, \"precision\" INTEGER, scale INTEGER, not_null BOOLEAN, default_kind VARCHAR, default_value VARCHAR, primary_key BOOLEAN, \"unique\" BOOLEAN)[]"
+        "STRUCT(name VARCHAR, type VARCHAR, length INTEGER, \"precision\" INTEGER, scale INTEGER, not_null BOOLEAN, default_kind VARCHAR, default_value VARCHAR, primary_key BOOLEAN, \"unique\" BOOLEAN, identity BOOLEAN)[]"
     } else if v == 5 {
         "STRUCT(name VARCHAR, type VARCHAR, length INTEGER, \"precision\" INTEGER, scale INTEGER)[]"
     } else {
@@ -249,7 +306,7 @@ pub(super) fn build_guarded_ddl_sql(
         "SELECT * FROM system.main.{product}_guarded_ddl(CAST(? AS VARCHAR), CAST(? AS VARCHAR), CAST(? AS VARCHAR), CAST(? AS VARCHAR), struct_pack(\
          contract_version := CAST({v} AS INTEGER), target_contract := 'EXECUTION_NAME', \
          action := CAST(? AS VARCHAR), name := CAST(? AS VARCHAR), index_name := CAST(? AS VARCHAR), owner := CAST(? AS VARCHAR), \
-         {extra}columns := CAST([{columns}] AS {col_ty}), keys := CAST([{keys}] AS VARCHAR[])){diag_arg}{cond_arg})"
+         {extra}columns := CAST([{columns}] AS {col_ty}), keys := CAST([{keys}] AS VARCHAR[]){tail_extra}){diag_arg}{cond_arg})"
     );
     (sql, args)
 }
@@ -305,6 +362,12 @@ fn validate_capabilities_document(
     document: &str,
 ) -> Result<()> {
     if !state.is_empty() || document.is_empty() {
+        if state == "0A000" && stage == "source_capability" {
+            return Err(EngineError::new(
+                "0A000",
+                "source database does not support native DDL capabilities",
+            ));
+        }
         let code = crate::error::map_sqlstate(if state.is_empty() { "0A000" } else { state });
         return Err(EngineError::new(
             code,
@@ -538,12 +601,15 @@ mod tests {
                     default_value: None,
                     primary_key: false,
                     unique: false,
+                    identity: false,
+                    precision_omitted: false,
                 }]
             } else {
                 vec![]
             },
             constraints: vec![],
             keys: vec![],
+            key_orders: vec![],
             conditional: false,
             query_sql: None,
             contract_version: version,
@@ -624,6 +690,8 @@ mod tests {
             default_value: Some("0".into()),
             primary_key: true,
             unique: true,
+            identity: true,
+            precision_omitted: false,
         }];
         p6.constraints = vec![DdlConstraintSpec {
             name: "chk_id".into(),
@@ -635,6 +703,9 @@ mod tests {
             check_column: "id".into(),
             check_operator: ">=".into(),
             check_value: "0".into(),
+            on_delete: String::new(),
+            on_update: String::new(),
+            check_nodes: vec![],
         }];
         let (sql_v6, _) = build_guarded_ddl_sql(&p6, false);
         assert!(
@@ -651,6 +722,18 @@ mod tests {
         );
         assert!(
             sql_v6.contains("\"unique\" := CAST(? AS BOOLEAN)"),
+            "{sql_v6}"
+        );
+        assert!(
+            sql_v6.contains("identity := CAST(? AS BOOLEAN)"),
+            "{sql_v6}"
+        );
+        assert!(
+            sql_v6.contains("on_delete := CAST(? AS VARCHAR)"),
+            "{sql_v6}"
+        );
+        assert!(
+            sql_v6.contains("key_orders := CAST([] AS VARCHAR[])"),
             "{sql_v6}"
         );
         assert!(sql_v6.contains(", conditional := true)"), "{sql_v6}");
@@ -682,6 +765,55 @@ mod tests {
                 r#"{"contract_version":1,"executor_available":false}"#
             )
             .is_ok()
+        );
+        let gp_err = validate_capabilities_document(
+            DataSourceKind::Greenplum,
+            "0A000",
+            "source_capability",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(gp_err.sqlstate, "0A000");
+        assert!(gp_err.to_string().contains("native DDL capabilities"));
+
+        // v6 add_constraint via single plan.constraint fallback with check_nodes + key_orders
+        let mut p6_add = sample_plan(6, "add_constraint", DataSourceKind::Oracle);
+        p6_add.columns.clear();
+        p6_add.key_orders = vec!["ASC".into(), "DESC".into()];
+        p6_add.constraint = Some(DdlConstraintSpec {
+            name: "chk_status_amount".into(),
+            kind: "check".into(),
+            columns: vec![],
+            reference_schema: String::new(),
+            reference_table: String::new(),
+            reference_columns: vec![],
+            check_column: String::new(),
+            check_operator: String::new(),
+            check_value: String::new(),
+            on_delete: "RESTRICT".into(),
+            on_update: "NO ACTION".into(),
+            check_nodes: vec![modorch_fedengine_contract::DdlCheckNodeSpec {
+                kind: "cmp".into(),
+                column_name: "amount".into(),
+                op: ">".into(),
+                value_kind: "decimal".into(),
+                values: vec!["0.5".into()],
+                children: vec![],
+            }],
+        });
+        let (sql_add, params_add) = build_guarded_ddl_sql(&p6_add, false);
+        assert!(sql_add.contains("oracle_guarded_ddl("), "{sql_add}");
+        assert!(
+            sql_add.contains(
+                "key_orders := CAST([CAST(? AS VARCHAR), CAST(? AS VARCHAR)] AS VARCHAR[])"
+            ),
+            "{sql_add}"
+        );
+        assert!(sql_add.contains("STRUCT(kind VARCHAR, column_name VARCHAR, op VARCHAR, value_kind VARCHAR, \"values\" VARCHAR[], children INTEGER[])"), "{sql_add}");
+        assert!(
+            params_add
+                .iter()
+                .any(|v| matches!(v, duckdb::types::Value::Text(s) if s == "0.5"))
         );
     }
 

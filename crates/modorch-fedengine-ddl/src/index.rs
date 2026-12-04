@@ -26,7 +26,15 @@ impl IndexIntent {
                 table,
                 self.columns
                     .iter()
-                    .map(|c| q(c))
+                    .enumerate()
+                    .map(|(idx, c)| {
+                        let order = self.key_orders.get(idx).map(String::as_str).unwrap_or("");
+                        if order == "desc" {
+                            format!("{} DESC", q(c))
+                        } else {
+                            q(c)
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             )

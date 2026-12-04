@@ -70,43 +70,55 @@ struct TimeZoneQuery {
     timezone: Option<String>,
 }
 
+fn single_header_value(headers: &HeaderMap, name: &str) -> Result<Option<String>> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(EngineError::config(format!("duplicate {name} header")));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| EngineError::config(format!("invalid {name} header")))?;
+    if raw.trim().is_empty() {
+        return Err(EngineError::config(format!("empty {name} header")));
+    }
+    Ok(Some(raw.to_string()))
+}
+
 fn resolve_request_timezone(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<modorch_fedengine_pg_compat::SessionTimeZone> {
     let query_tz = if uri.query().is_some() {
-        axum::extract::Query::<TimeZoneQuery>::try_from_uri(uri)
+        let q = axum::extract::Query::<TimeZoneQuery>::try_from_uri(uri)
             .map_err(|_| EngineError::config("invalid timezone query parameter"))?
             .0
-            .timezone
+            .timezone;
+        if let Some(ref raw) = q
+            && raw.trim().is_empty()
+        {
+            return Err(EngineError::config("empty timezone query parameter"));
+        }
+        q
     } else {
         None
     };
-    let header_tz = match headers.get("x-fedquery-timezone") {
-        Some(value) => Some(
-            value
-                .to_str()
-                .map_err(|_| EngineError::config("invalid X-FedQuery-TimeZone header"))?
-                .to_string(),
-        ),
-        None => None,
-    };
-    match (header_tz, query_tz) {
-        (Some(h), Some(q)) => {
-            let h_tz = modorch_fedengine_pg_compat::parse_session_timezone(&h)?;
-            let q_tz = modorch_fedengine_pg_compat::parse_session_timezone(&q)?;
-            if h_tz != q_tz {
-                return Err(EngineError::config(
-                    "conflicting X-FedQuery-TimeZone header and timezone query parameter",
-                ));
+    let canonical_tz = single_header_value(headers, "x-time-zone")?;
+    let legacy_tz = single_header_value(headers, "x-fedquery-timezone")?;
+    let mut resolved: Option<modorch_fedengine_pg_compat::SessionTimeZone> = None;
+    for raw in [canonical_tz, legacy_tz, query_tz].into_iter().flatten() {
+        let parsed = modorch_fedengine_pg_compat::parse_session_timezone(&raw)?;
+        if let Some(ref existing) = resolved {
+            if existing != &parsed {
+                return Err(EngineError::config("conflicting timezone specification"));
             }
-            Ok(h_tz)
+        } else {
+            resolved = Some(parsed);
         }
-        (Some(raw), None) | (None, Some(raw)) => {
-            modorch_fedengine_pg_compat::parse_session_timezone(&raw)
-        }
-        (None, None) => Ok(modorch_fedengine_pg_compat::SessionTimeZone::utc()),
     }
+    Ok(resolved.unwrap_or_else(modorch_fedengine_pg_compat::SessionTimeZone::utc))
 }
 
 #[derive(Deserialize)]
@@ -238,15 +250,34 @@ impl Browser {
         namespace: Option<&str>,
         route: &[&str],
     ) -> Result<Value> {
+        self.route_in_namespace_with_timezone(method, uri, headers, body, namespace, route)
+            .await
+            .map(|(value, _)| value)
+    }
+    pub(crate) async fn route_in_namespace_with_timezone(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &Bytes,
+        namespace: Option<&str>,
+        route: &[&str],
+    ) -> Result<(Value, Option<String>)> {
         match route {
             ["queries", id] if *method == Method::POST => {
                 let tz = resolve_request_timezone(uri, headers)?;
+                let tz_display = tz.display.clone();
                 let input: Start = serde_json::from_slice(body)
                     .map_err(|_| EngineError::config("invalid query request"))?;
-                self.start(id, input, tz, namespace).await
+                let view = self.start(id, input, tz, namespace).await?;
+                Ok((view, Some(tz_display)))
             }
-            ["queries", id] if *method == Method::GET => self.job(id, false, namespace),
-            ["queries", id, "cancel"] if *method == Method::POST => self.job(id, true, namespace),
+            ["queries", id] if *method == Method::GET => {
+                Ok((self.job(id, false, namespace)?, None))
+            }
+            ["queries", id, "cancel"] if *method == Method::POST => {
+                Ok((self.job(id, true, namespace)?, None))
+            }
             [kind @ ("schemas" | "objects" | "object")] if *method == Method::GET => {
                 let p = axum::extract::Query::<Parameters>::try_from_uri(uri)
                     .map_err(|_| EngineError::config("invalid browser parameters"))?
@@ -273,7 +304,7 @@ impl Browser {
                 let value = self.directory(kind, &p, &ctx).await?;
                 self.context(namespace, &p.database, p.oid, p.revision, Some(&ctx.stamp))
                     .await?;
-                Ok(value)
+                Ok((value, None))
             }
             _ => Err(EngineError::new("42704", "browser route does not exist")),
         }
@@ -725,4 +756,64 @@ fn source_snapshot(ctx: &Context, mapping: &VisibleCatalog) -> Result<String> {
         .find(|c| c.id == mapping.id && c.mapping.is_none())
         .map(|c| c.snapshot_id.clone())
         .ok_or_else(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_x_time_zone_and_legacy_aliases_strictly() {
+        let uri: Uri = "/api/v1/browser/queries/q1".parse().unwrap();
+        let mut h = HeaderMap::new();
+        assert_eq!(resolve_request_timezone(&uri, &h).unwrap().display, "UTC");
+
+        h.insert("x-time-zone", "Asia/Shanghai".parse().unwrap());
+        assert_eq!(
+            resolve_request_timezone(&uri, &h).unwrap().display,
+            "Asia/Shanghai"
+        );
+
+        h.append("x-time-zone", "UTC".parse().unwrap());
+        let dup_err = resolve_request_timezone(&uri, &h).unwrap_err();
+        assert_eq!(dup_err.sqlstate, "22023");
+
+        let mut h_empty = HeaderMap::new();
+        h_empty.insert("x-time-zone", "   ".parse().unwrap());
+        assert_eq!(
+            resolve_request_timezone(&uri, &h_empty)
+                .unwrap_err()
+                .sqlstate,
+            "22023"
+        );
+
+        let mut h_conflict = HeaderMap::new();
+        h_conflict.insert("x-time-zone", "Asia/Shanghai".parse().unwrap());
+        h_conflict.insert("x-fedquery-timezone", "UTC".parse().unwrap());
+        assert_eq!(
+            resolve_request_timezone(&uri, &h_conflict)
+                .unwrap_err()
+                .sqlstate,
+            "22023"
+        );
+
+        let mut h_subminute = HeaderMap::new();
+        h_subminute.insert("x-time-zone", "+05:30".parse().unwrap());
+        assert_eq!(
+            resolve_request_timezone(&uri, &h_subminute)
+                .unwrap_err()
+                .sqlstate,
+            "0A000"
+        );
+
+        let mut h_agree = HeaderMap::new();
+        h_agree.insert("x-time-zone", "Asia/Shanghai".parse().unwrap());
+        let q_uri: Uri = "/api/v1/browser/queries/q1?timezone=Asia/Shanghai"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            resolve_request_timezone(&q_uri, &h_agree).unwrap().display,
+            "Asia/Shanghai"
+        );
+    }
 }

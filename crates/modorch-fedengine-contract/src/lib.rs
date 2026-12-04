@@ -332,6 +332,15 @@ pub struct GuardedMutationPlan {
     pub text_literals: Vec<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdlCheckNodeSpec {
+    pub kind: String,
+    pub column_name: String,
+    pub op: String,
+    pub value_kind: String,
+    pub values: Vec<String>,
+    pub children: Vec<i32>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DdlColumnSpec {
     pub name: String,
     pub type_name: String,
@@ -343,6 +352,8 @@ pub struct DdlColumnSpec {
     pub default_value: Option<String>,
     pub primary_key: bool,
     pub unique: bool,
+    pub identity: bool,
+    pub precision_omitted: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DdlConstraintSpec {
@@ -355,6 +366,9 @@ pub struct DdlConstraintSpec {
     pub check_column: String,
     pub check_operator: String,
     pub check_value: String,
+    pub on_delete: String,
+    pub on_update: String,
+    pub check_nodes: Vec<DdlCheckNodeSpec>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardedDdlPlan {
@@ -377,6 +391,7 @@ pub struct GuardedDdlPlan {
     pub identity_mode: String,
     pub columns: Vec<DdlColumnSpec>,
     pub keys: Vec<String>,
+    pub key_orders: Vec<String>,
     pub conditional: bool,
     pub query_sql: Option<String>,
     pub contract_version: i32,

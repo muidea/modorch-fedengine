@@ -2,7 +2,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, Method, StatusCode, Uri},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{any, get},
 };
@@ -270,10 +270,22 @@ async fn dispatch(
     if let ["browser", rest @ ..] = route {
         return match state
             .browser
-            .route_in_namespace(&method, &uri, &headers, &body, namespace, rest)
+            .route_in_namespace_with_timezone(&method, &uri, &headers, &body, namespace, rest)
             .await
         {
-            Ok(value) => (StatusCode::OK, axum::Json(value)).into_response(),
+            Ok((value, Some(tz_display))) => {
+                if let Ok(header_val) = HeaderValue::from_str(&tz_display) {
+                    (
+                        StatusCode::OK,
+                        [(HeaderName::from_static("x-time-zone"), header_val)],
+                        axum::Json(value),
+                    )
+                        .into_response()
+                } else {
+                    (StatusCode::OK, axum::Json(value)).into_response()
+                }
+            }
+            Ok((value, None)) => (StatusCode::OK, axum::Json(value)).into_response(),
             Err(error) => error_response(error),
         };
     }

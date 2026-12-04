@@ -6,7 +6,7 @@
 |---|---|
 | SELECT、聚合、CTE、子查询、JOIN | 支持 PostgreSQL/Greenplum/KingbaseES、MySQL/MariaDB/StarRocks、Oracle/SQL Server/Dameng/Db2/SAP HANA；函数为显式安全白名单，含 StarRocks 单源/类型改写 |
 | INSERT/UPDATE/DELETE | 完整对象和依赖必须属于一个受支持事务源；经各扩展 Guarded CRUD 通道执行（StarRocks 固定只读，0A000 拒绝写入） |
-| INSERT ... RETURNING | 支持全部 10 个事务源单标识列 RETURNING（PG 家族原生 RETURNING、MySQL `LAST_INSERT_ID()`/MariaDB 原生 RETURNING、SQL Server `OUTPUT INSERTED`、DB2 `FINAL TABLE`、Oracle/Dameng 单行 `RETURNING ... INTO ?`、SAP HANA 同连接 `CURRENT_IDENTITY_VALUE()`）；Oracle/Dameng 多行 INSERT RETURNING 返回 0A000 |
+| INSERT ... RETURNING | 支持全部 10 个事务源单标识列 RETURNING（PG 家族原生 RETURNING 含 Greenplum/KingbaseES、MySQL `LAST_INSERT_ID()` 含无符号主键 `NUMERIC(20,0)` / MariaDB 原生 RETURNING、SQL Server `OUTPUT INSERTED`、DB2 `FINAL TABLE`、Oracle/Dameng 单行 `RETURNING ... INTO ?`、SAP HANA 同连接 `CURRENT_IDENTITY_VALUE()`）；Oracle/Dameng 多行 INSERT RETURNING 返回 0A000 |
 | UPDATE / DELETE ... RETURNING | UPDATE RETURNING 支持 PostgreSQL/Greenplum/KingbaseES（原生 RETURNING）、SQL Server（`OUTPUT INSERTED`）、DB2（`FINAL TABLE`）、Oracle/Dameng（单行 `RETURNING ... INTO ?`），MySQL/MariaDB/HANA 返回 0A000；DELETE RETURNING 支持 PG 家族、MariaDB（原生 RETURNING）、SQL Server（`OUTPUT DELETED`）、DB2（`OLD TABLE`）、Oracle/Dameng（单行 `RETURNING ... INTO ?`），MySQL/HANA 返回 0A000 |
 | Oracle 多行写入与日期/二进制参数 | 多行 INSERT VALUES 自动改写为 `INSERT ALL ... SELECT 1 FROM DUAL`；DATE/TIMESTAMP/TIMESTAMPTZ 占位符分别包装 `TO_DATE`/`TO_TIMESTAMP`/`TO_TIMESTAMP_TZ`，BYTEA 按 BLOB 绑定 |
 | 参数复用与乱序绑定 | 经 `param_map` 在 DuckDB `?` 占位符执行前完成槽位映射与重放，全部 `?` 占位符方言（MySQL 家族与 5 个 ODBC 源）均支持 `$1 ... $1` 与 `$2 ... $1` |

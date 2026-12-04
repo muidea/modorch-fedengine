@@ -98,9 +98,8 @@ fn mysql_default(v: &Value) -> Option<MetadataExpression> {
         });
     let typ = v["_literal_type"].as_str().unwrap_or("");
     let pg = match typ {
-        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set" => {
-            Some(quote_literal(text))
-        }
+        "char" | "varchar" | "string" | "tinytext" | "text" | "mediumtext" | "longtext"
+        | "enum" | "set" => Some(quote_literal(text)),
         "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "decimal"
         | "numeric" | "float" | "double" => {
             let number = text.strip_prefix(['-', '+']).unwrap_or(text);
@@ -407,7 +406,7 @@ fn pg_queries(version: u32, condition: &str) -> Vec<(&'static str, String)> {
         (
             "details",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('source_id',c.oid::text,'comment',obj_description(c.oid,'pg_class'),'dependencies',CASE WHEN c.relkind IN ('v','m') AND NOT EXISTS (SELECT 1 FROM pg_rewrite xr JOIN pg_depend xd ON xd.classid='pg_rewrite'::regclass AND xd.objid=xr.oid WHERE xr.ev_class=c.oid AND xd.refclassid<>'pg_class'::regclass AND xd.deptype='n') THEN coalesce((SELECT json_agg(json_build_object('schema',dn.nspname,'table',dc.relname)) FROM (SELECT DISTINCT d.refobjid FROM pg_rewrite rw JOIN pg_depend d ON d.classid='pg_rewrite'::regclass AND d.objid=rw.oid AND d.refclassid='pg_class'::regclass WHERE rw.ev_class=c.oid AND d.refobjid<>c.oid) deps JOIN pg_class dc ON dc.oid=deps.refobjid JOIN pg_namespace dn ON dn.oid=dc.relnamespace),'[]'::json) END,'_definition',CASE WHEN c.relkind IN ('v','m') THEN pg_get_viewdef(c.oid,false) END)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND {condition} ORDER BY 1,2"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('source_id',c.oid::text,'comment',dt.description,'dependencies',CASE WHEN c.relkind IN ('v','m') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite xr JOIN pg_catalog.pg_depend xd ON xd.classid='pg_catalog.pg_rewrite'::regclass AND xd.objid=xr.oid WHERE xr.ev_class=c.oid AND xd.refclassid<>'pg_catalog.pg_class'::regclass AND xd.deptype='n') THEN coalesce((SELECT json_agg(json_build_object('schema',dn.nspname,'table',dc.relname)) FROM (SELECT DISTINCT d.refobjid FROM pg_catalog.pg_rewrite rw JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_rewrite'::regclass AND d.objid=rw.oid AND d.refclassid='pg_catalog.pg_class'::regclass WHERE rw.ev_class=c.oid AND d.refobjid<>c.oid) deps JOIN pg_catalog.pg_class dc ON dc.oid=deps.refobjid JOIN pg_catalog.pg_namespace dn ON dn.oid=dc.relnamespace),'[]'::json) END,'_definition',CASE WHEN c.relkind IN ('v','m') THEN pg_get_viewdef(c.oid,false) END)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_catalog.pg_description dt ON dt.objoid=c.oid AND dt.classoid='pg_catalog.pg_class'::regclass AND dt.objsubid=0 WHERE c.relkind IN ('r','v','m','f','p') AND {condition} ORDER BY 1,2"
             ),
         ),
         (
@@ -419,7 +418,7 @@ fn pg_queries(version: u32, condition: &str) -> Vec<(&'static str, String)> {
         (
             "column_properties",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('name',a.attname,'_definition_safe',NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid='pg_attrdef'::regclass AND xd.objid=d.oid AND xd.deptype='n' AND NOT (xd.refclassid='pg_class'::regclass AND xd.refobjid=c.oid)),'source_id',a.attnum::text,'identity',{identity},'_default',{default},'_generated',{generated},'comment',col_description(c.oid,a.attnum))::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum WHERE c.relkind IN ('r','v','m','f','p') AND a.attnum>0 AND NOT a.attisdropped AND {condition} ORDER BY 1,2,a.attnum"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('name',a.attname,'_definition_safe',NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend xd WHERE xd.classid='pg_catalog.pg_attrdef'::regclass AND xd.objid=d.oid AND xd.deptype='n' AND NOT (xd.refclassid='pg_catalog.pg_class'::regclass AND xd.refobjid=c.oid)),'source_id',a.attnum::text,'identity',{identity},'_default',{default},'_generated',{generated},'comment',dc.description)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum LEFT JOIN pg_catalog.pg_description dc ON dc.objoid=c.oid AND dc.classoid='pg_catalog.pg_class'::regclass AND dc.objsubid=a.attnum WHERE c.relkind IN ('r','v','m','f','p') AND a.attnum>0 AND NOT a.attisdropped AND {condition} ORDER BY 1,2,a.attnum"
             ),
         ),
         (

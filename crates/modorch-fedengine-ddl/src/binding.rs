@@ -544,6 +544,7 @@ impl VisitorMut for Binder<'_> {
                 "greatest",
                 "least",
                 "date_trunc",
+                "pg_catalog.date_trunc",
                 "date_part",
                 "extract",
                 "now",
@@ -618,6 +619,12 @@ pub(super) fn bind_constraints(
                 | ColumnOption::PrimaryKey(_)
                 | ColumnOption::Unique(_)
                 | ColumnOption::Check(_) => {}
+                ColumnOption::Generated {
+                    generated_as: GeneratedAs::ByDefault,
+                    sequence_options,
+                    generation_expr: None,
+                    ..
+                } if sequence_options.as_ref().is_none_or(Vec::is_empty) => {}
                 _ => return Err(EngineError::unsupported("column option is not enabled")),
             }
         }
@@ -793,6 +800,71 @@ pub(super) fn validate_cast_type(ty: &DataType) -> Result<()> {
                         | "point"
                 ) {
                     return Ok(());
+                }
+                if matches!(
+                    pg_name,
+                    "char"
+                        | "oid"
+                        | "name"
+                        | "money"
+                        | "bit"
+                        | "varbit"
+                        | "xml"
+                        | "inet"
+                        | "cidr"
+                        | "macaddr"
+                        | "macaddr8"
+                        | "tsvector"
+                        | "tsquery"
+                        | "line"
+                        | "lseg"
+                        | "box"
+                        | "path"
+                        | "polygon"
+                        | "circle"
+                        | "record"
+                        | "void"
+                        | "int2vector"
+                        | "oidvector"
+                        | "tid"
+                        | "xid"
+                        | "xid8"
+                        | "cid"
+                        | "aclitem"
+                        | "unknown"
+                        | "pg_lsn"
+                        | "pg_snapshot"
+                        | "txid_snapshot"
+                        | "jsonpath"
+                        | "gtsvector"
+                        | "cstring"
+                        | "regproc"
+                        | "regprocedure"
+                        | "regoper"
+                        | "regoperator"
+                        | "regclass"
+                        | "regtype"
+                        | "regrole"
+                        | "regnamespace"
+                        | "regconfig"
+                        | "regdictionary"
+                        | "regcollation"
+                        | "int4range"
+                        | "int8range"
+                        | "numrange"
+                        | "tsrange"
+                        | "tstzrange"
+                        | "daterange"
+                        | "int4multirange"
+                        | "int8multirange"
+                        | "nummultirange"
+                        | "tsmultirange"
+                        | "tstzmultirange"
+                        | "datemultirange"
+                ) {
+                    return Err(EngineError::unsupported(
+                        "cast target type is not supported",
+                    ));
                 }
                 return Err(EngineError::new(
                     "42704",

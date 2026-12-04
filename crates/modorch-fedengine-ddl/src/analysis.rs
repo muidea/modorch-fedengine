@@ -283,6 +283,7 @@ impl Analyzer {
                             table: owner_table.clone(),
                             name: object.name.clone(),
                             columns: vec![],
+                            key_orders: vec![],
                             unique: false,
                             create: false,
                             if_exists: true,
@@ -309,6 +310,7 @@ impl Analyzer {
                             table: owner.table.clone(),
                             name: object.name.clone(),
                             columns: vec![],
+                            key_orders: vec![],
                             unique: false,
                             create: false,
                             if_exists: *if_exists,
@@ -361,27 +363,38 @@ impl Analyzer {
                     }
                 };
                 let mut columns = Vec::new();
+                let mut key_orders = Vec::with_capacity(i.columns.len());
+                let mut has_desc = false;
                 for c in &i.columns {
                     let Expr::Identifier(id) = &c.column.expr else {
                         return Err(EngineError::unsupported("expression indexes are disabled"));
                     };
-                    if c.operator_class.is_some()
-                        || c.column.options.asc.is_some()
-                        || c.column.options.nulls_first.is_some()
-                    {
+                    if c.operator_class.is_some() || c.column.options.nulls_first.is_some() {
                         return Err(EngineError::unsupported(
                             "index sort/operator options are disabled",
                         ));
                     }
+                    let order = match c.column.options.asc {
+                        Some(false) => {
+                            has_desc = true;
+                            "desc"
+                        }
+                        Some(true) | None => "asc",
+                    };
                     columns.push(id.value.clone());
+                    key_orders.push(order.to_string());
                 }
                 if columns.is_empty() {
                     return Err(EngineError::unsupported("index requires columns"));
+                }
+                if !has_desc {
+                    key_orders.clear();
                 }
                 index = Some(IndexIntent {
                     table: table.clone(),
                     name: index_name,
                     columns,
+                    key_orders,
                     unique: i.unique,
                     create: true,
                     if_exists: i.if_not_exists,
@@ -663,6 +676,7 @@ impl Analyzer {
                 identity_mode: String::new(),
                 columns: Vec::new(),
                 keys: Vec::new(),
+                key_orders: Vec::new(),
                 conditional: false,
                 only: false,
                 query_sql: None,

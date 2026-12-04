@@ -404,7 +404,14 @@ fn mysql_remote_compatible(query: &Query) -> bool {
                 ok = false;
                 return ControlFlow::Break(());
             }
-            Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("date_trunc") => {
+            Expr::Function(f)
+                if Analyzer::parts(&f.name).is_ok_and(|parts| {
+                    parts.len() == 1 && parts[0].eq_ignore_ascii_case("date_trunc")
+                        || (parts.len() == 2
+                            && parts[0].eq_ignore_ascii_case("pg_catalog")
+                            && parts[1].eq_ignore_ascii_case("date_trunc"))
+                }) =>
+            {
                 ok = false;
                 return ControlFlow::Break(());
             }

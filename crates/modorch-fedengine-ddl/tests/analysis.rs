@@ -1955,13 +1955,68 @@ fn absorbs_char_identity_desc_index_extended_check_fk_actions_and_decimal_defaul
             .is_err()
     );
 
-    // 4. pg_catalog.date_trunc blocks MySQL pushdown & pg_catalog.money returns 0A000
+    // 4. pg_catalog.date_trunc unqualifies to date_trunc, blocks MySQL pushdown & pg_catalog.money returns 0A000
     let trunc = a
         .analyze("SELECT pg_catalog.date_trunc('day', my_s.app.events.ts) FROM my_s.app.events")
         .unwrap();
     assert!(!trunc.sql.contains("mysql_query("), "{}", trunc.sql);
+    assert!(
+        !trunc.sql.contains("pg_catalog.date_trunc"),
+        "{}",
+        trunc.sql
+    );
+    assert!(trunc.sql.contains("date_trunc("), "{}", trunc.sql);
     assert_eq!(
         a.analyze("SELECT 1::pg_catalog.money")
+            .unwrap_err()
+            .sqlstate,
+        "0A000"
+    );
+
+    // 5. 5-clause chained AND flattens to depth 2; genuine depth-5 nested CHECK fails; GP CREATE TABLE FK fails early
+    let chk_5and = a
+        .analyze(
+            "CREATE TABLE pg_src.public.t_5and (
+                a INT, b INT, c INT, d INT, e INT,
+                CONSTRAINT chk_5 PRIMARY KEY (a),
+                CONSTRAINT chk_chain CHECK (a = 1 AND b = 2 AND c = 3 AND d = 4 AND e = 5)
+            )",
+        )
+        .unwrap()
+        .ddl_intent
+        .unwrap()
+        .into_guarded_plan(pg_src, "db".into(), "public".into(), "o".into())
+        .unwrap()
+        .unwrap();
+    let chain = chk_5and
+        .constraints
+        .iter()
+        .find(|c| c.name == "chk_chain")
+        .unwrap();
+    assert_eq!(chain.check_nodes[0].kind, "and");
+    assert_eq!(chain.check_nodes[0].children, vec![1, 2, 3, 4, 5]);
+
+    let chk_deep = a.analyze(
+        "CREATE TABLE pg_src.public.t_deep (
+                a INT,
+                CHECK ((((a = 1 AND a = 2) OR a = 3) AND a = 4) OR a = 5)
+            )",
+    );
+    assert!(chk_deep.is_err());
+
+    let gp_fk = a
+        .analyze(
+            "CREATE TABLE gp_src.public.t_fk (
+                id INT PRIMARY KEY,
+                pid INT REFERENCES gp_src.public.p(id)
+            )",
+        )
+        .unwrap();
+    assert_eq!(
+        gp_fk
+            .ddl_intent
+            .unwrap()
+            .into_guarded_plan(gp_src, "db".into(), "public".into(), "o".into())
             .unwrap_err()
             .sqlstate,
         "0A000"

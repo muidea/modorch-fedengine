@@ -776,10 +776,9 @@ mod tests {
         assert_eq!(gp_err.sqlstate, "0A000");
         assert!(gp_err.to_string().contains("native DDL capabilities"));
 
-        // v6 add_constraint via single plan.constraint fallback with check_nodes + key_orders
+        // v6 add_constraint CHECK via single plan.constraint fallback with check_nodes
         let mut p6_add = sample_plan(6, "add_constraint", DataSourceKind::Oracle);
         p6_add.columns.clear();
-        p6_add.key_orders = vec!["ASC".into(), "DESC".into()];
         p6_add.constraint = Some(DdlConstraintSpec {
             name: "chk_status_amount".into(),
             kind: "check".into(),
@@ -790,10 +789,10 @@ mod tests {
             check_column: String::new(),
             check_operator: String::new(),
             check_value: String::new(),
-            on_delete: "RESTRICT".into(),
-            on_update: "NO ACTION".into(),
+            on_delete: String::new(),
+            on_update: String::new(),
             check_nodes: vec![modorch_fedengine_contract::DdlCheckNodeSpec {
-                kind: "cmp".into(),
+                kind: "comparison".into(),
                 column_name: "amount".into(),
                 op: ">".into(),
                 value_kind: "decimal".into(),
@@ -804,16 +803,68 @@ mod tests {
         let (sql_add, params_add) = build_guarded_ddl_sql(&p6_add, false);
         assert!(sql_add.contains("oracle_guarded_ddl("), "{sql_add}");
         assert!(
-            sql_add.contains(
-                "key_orders := CAST([CAST(? AS VARCHAR), CAST(? AS VARCHAR)] AS VARCHAR[])"
-            ),
+            sql_add.contains("key_orders := CAST([] AS VARCHAR[])"),
             "{sql_add}"
         );
         assert!(sql_add.contains("STRUCT(kind VARCHAR, column_name VARCHAR, op VARCHAR, value_kind VARCHAR, \"values\" VARCHAR[], children INTEGER[])"), "{sql_add}");
         assert!(
             params_add
                 .iter()
+                .any(|v| matches!(v, duckdb::types::Value::Text(s) if s == "comparison"))
+        );
+        assert!(
+            params_add
+                .iter()
                 .any(|v| matches!(v, duckdb::types::Value::Text(s) if s == "0.5"))
+        );
+
+        // v6 add_constraint FOREIGN KEY with canonical lowercase referential actions
+        let mut p6_fk = sample_plan(6, "add_constraint", DataSourceKind::Postgres);
+        p6_fk.columns.clear();
+        p6_fk.constraint = Some(DdlConstraintSpec {
+            name: "fk_user".into(),
+            kind: "foreign_key".into(),
+            columns: vec!["user_id".into()],
+            reference_schema: "public".into(),
+            reference_table: "users".into(),
+            reference_columns: vec!["id".into()],
+            check_column: String::new(),
+            check_operator: String::new(),
+            check_value: String::new(),
+            on_delete: "cascade".into(),
+            on_update: "restrict".into(),
+            check_nodes: vec![],
+        });
+        let (sql_fk, params_fk) = build_guarded_ddl_sql(&p6_fk, false);
+        assert!(sql_fk.contains("postgres_guarded_ddl("), "{sql_fk}");
+        assert!(
+            params_fk
+                .iter()
+                .any(|v| matches!(v, duckdb::types::Value::Text(s) if s == "cascade"))
+        );
+        assert!(
+            params_fk
+                .iter()
+                .any(|v| matches!(v, duckdb::types::Value::Text(s) if s == "restrict"))
+        );
+
+        // v6 create_index with canonical lowercase key_orders
+        let mut p6_idx = sample_plan(6, "create_index", DataSourceKind::Postgres);
+        p6_idx.columns.clear();
+        p6_idx.index_name = "idx_rate_desc".into();
+        p6_idx.keys = vec!["rate".into(), "id".into()];
+        p6_idx.key_orders = vec!["desc".into(), "asc".into()];
+        let (sql_idx, params_idx) = build_guarded_ddl_sql(&p6_idx, false);
+        assert!(
+            sql_idx.contains(
+                "key_orders := CAST([CAST(? AS VARCHAR), CAST(? AS VARCHAR)] AS VARCHAR[])"
+            ),
+            "{sql_idx}"
+        );
+        assert!(
+            params_idx
+                .iter()
+                .any(|v| matches!(v, duckdb::types::Value::Text(s) if s == "desc"))
         );
     }
 

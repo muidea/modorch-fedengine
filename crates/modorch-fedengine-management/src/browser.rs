@@ -91,7 +91,15 @@ fn resolve_request_timezone(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<modorch_fedengine_pg_compat::SessionTimeZone> {
-    let query_tz = if uri.query().is_some() {
+    let query_tz = if let Some(q_raw) = uri.query() {
+        let tz_param_count = q_raw
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .filter(|p| p.split_once('=').map(|(k, _)| k).unwrap_or(p) == "timezone")
+            .count();
+        if tz_param_count > 1 {
+            return Err(EngineError::config("duplicate timezone query parameter"));
+        }
         let q = axum::extract::Query::<TimeZoneQuery>::try_from_uri(uri)
             .map_err(|_| EngineError::config("invalid timezone query parameter"))?
             .0
@@ -814,6 +822,16 @@ mod tests {
         assert_eq!(
             resolve_request_timezone(&q_uri, &h_agree).unwrap().display,
             "Asia/Shanghai"
+        );
+
+        let q_dup_uri: Uri = "/api/v1/browser/queries/q1?timezone=UTC&timezone=Asia/Shanghai"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            resolve_request_timezone(&q_dup_uri, &HeaderMap::new())
+                .unwrap_err()
+                .sqlstate,
+            "22023"
         );
     }
 }

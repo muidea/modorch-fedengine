@@ -511,9 +511,9 @@ impl VisitorMut for Binder<'_> {
             if let Ok(parts) = Analyzer::parts(&f.name)
                 && parts.len() == 2
                 && parts[0] == "pg_catalog"
-                && parts[1] == "timezone"
+                && matches!(parts[1].as_str(), "timezone" | "date_trunc")
             {
-                f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new("timezone"))]);
+                f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(&parts[1]))]);
             }
             let name = f.name.to_string().to_lowercase();
             const ALLOWED: &[&str] = &[
@@ -544,7 +544,6 @@ impl VisitorMut for Binder<'_> {
                 "greatest",
                 "least",
                 "date_trunc",
-                "pg_catalog.date_trunc",
                 "date_part",
                 "extract",
                 "now",

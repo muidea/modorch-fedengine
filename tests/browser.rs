@@ -369,13 +369,13 @@ async fn query_idempotency_limits_cancel_timeout_and_checked_shutdown() {
     assert_eq!(engine.metrics().active_workers, 0);
 }
 
-async fn http_with_headers(
+async fn http_with_headers_and_head(
     address: SocketAddr,
     method: &str,
     path: &str,
     extra_headers: &[(&str, &str)],
     body: Value,
-) -> (u16, Value) {
+) -> (u16, String, Value) {
     let mut socket = TcpStream::connect(address).await.unwrap();
     let body = body.to_string();
     let mut header_lines = String::new();
@@ -402,8 +402,21 @@ async fn http_with_headers(
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
     (
         head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        head.to_string(),
         serde_json::from_str(body).unwrap(),
     )
+}
+
+async fn http_with_headers(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Value,
+) -> (u16, Value) {
+    let (status, _, json_body) =
+        http_with_headers_and_head(address, method, path, extra_headers, body).await;
+    (status, json_body)
 }
 
 #[tokio::test]
@@ -466,23 +479,80 @@ async fn sql_debugger_timezone_header_query_param_and_validation() {
         assert_eq!(res["result"]["rows"][0], json!([want_ts, want_tz]));
     }
 
-    // Invalid / unsupported / conflicting timezones -> 400
-    for (qp, hdr, want_code) in [
-        (Some("Mars/Bad"), None, "22023"),
-        (Some("%2B05%3A30"), None, "0A000"),
-        (Some("UTC"), Some("Asia/Shanghai"), "22023"),
+    // Canonical X-Time-Zone response header echo + SHOW TIME ZONE + pg_catalog.date_trunc local DuckDB execution
+    let id_show = uuid::Uuid::new_v4().to_string();
+    let (st_show, head_show, view_show) = http_with_headers_and_head(
+        api,
+        "POST",
+        &format!("browser/queries/{id_show}"),
+        &[("X-Time-Zone", "Asia/Shanghai")],
+        start(&db, "SHOW TIME ZONE"),
+    )
+    .await;
+    assert_eq!(st_show, 200, "{view_show}");
+    assert!(
+        head_show
+            .to_ascii_lowercase()
+            .contains("\r\nx-time-zone: asia/shanghai\r\n")
+            || head_show
+                .to_ascii_lowercase()
+                .ends_with("\r\nx-time-zone: asia/shanghai"),
+        "{head_show}"
+    );
+    let done_show = finish(api, &id_show).await;
+    assert_eq!(done_show["status"], "succeeded", "{done_show}");
+    assert_eq!(done_show["result"]["columns"][0]["name"], "TimeZone");
+    assert_eq!(done_show["result"]["rows"][0], json!(["Asia/Shanghai"]));
+
+    let id_trunc = uuid::Uuid::new_v4().to_string();
+    let (st_trunc, view_trunc) = http_with_headers(
+        api,
+        "POST",
+        &format!("browser/queries/{id_trunc}"),
+        &[],
+        start(
+            &db,
+            "SELECT pg_catalog.date_trunc('day', TIMESTAMP '2026-06-15 12:34:56')::VARCHAR AS d",
+        ),
+    )
+    .await;
+    assert_eq!(st_trunc, 200, "{view_trunc}");
+    let done_trunc = finish(api, &id_trunc).await;
+    assert_eq!(done_trunc["status"], "succeeded", "{done_trunc}");
+    assert_eq!(
+        done_trunc["result"]["rows"][0],
+        json!(["2026-06-15 00:00:00"])
+    );
+
+    // Invalid / unsupported / conflicting / duplicate timezones -> 400 and NO x-time-zone response header
+    for (qp, hdrs, want_code) in [
+        (Some("Mars/Bad"), vec![], "22023"),
+        (Some("%2B05%3A30"), vec![], "0A000"),
+        (
+            Some("UTC"),
+            vec![("X-FedQuery-TimeZone", "Asia/Shanghai")],
+            "22023",
+        ),
+        (Some("UTC&timezone=Asia/Shanghai"), vec![], "22023"),
+        (
+            None,
+            vec![("X-Time-Zone", "UTC"), ("X-Time-Zone", "Asia/Shanghai")],
+            "22023",
+        ),
     ] {
         let id = uuid::Uuid::new_v4().to_string();
         let path = match qp {
             Some(q) => format!("browser/queries/{id}?timezone={q}"),
             None => format!("browser/queries/{id}"),
         };
-        let hdrs: Vec<(&str, &str)> = hdr
-            .map(|h| vec![("X-FedQuery-TimeZone", h)])
-            .unwrap_or_default();
-        let (st, v) = http_with_headers(api, "POST", &path, &hdrs, start(&db, sql)).await;
+        let (st, head, v) =
+            http_with_headers_and_head(api, "POST", &path, &hdrs, start(&db, sql)).await;
         assert_eq!(st, 400, "{v}");
         assert_eq!(v["code"], want_code, "{v}");
+        assert!(
+            !head.to_ascii_lowercase().contains("x-time-zone:"),
+            "{head}"
+        );
     }
 
     engine.shutdown_until_drained().await.unwrap();

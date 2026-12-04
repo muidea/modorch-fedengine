@@ -517,7 +517,7 @@ fn strip_nested_parens(mut expr: &Expr) -> &Expr {
 }
 
 fn parse_check_ast(expr: &Expr, depth: usize, leaves: &mut usize) -> Result<CheckAst> {
-    if depth > 4 {
+    if depth > 64 {
         return Err(EngineError::unsupported(
             "CHECK expression exceeds depth limit",
         ));
@@ -1361,9 +1361,10 @@ pub(crate) fn build_guarded_plan(
                     .constraint
                     .as_ref()
                     .is_some_and(|c| c.kind == "foreign_key")
+                || intent.constraints.iter().any(|c| c.kind == "foreign_key")
             {
                 return Err(EngineError::unsupported(
-                    "Greenplum ADD CONSTRAINT FOREIGN KEY is not supported",
+                    "Greenplum FOREIGN KEY constraints are not supported",
                 ));
             }
             if intent.action == "create_table" {

@@ -8,7 +8,7 @@ import pathlib
 import platform
 import tempfile
 
-REQUIRED_EXTENSIONS = ('postgres', 'mysql')
+REQUIRED_EXTENSIONS = ('postgres', 'mysql', 'pg_adapter')
 OPTIONAL_EXTENSIONS = ('oracle', 'sqlserver', 'odbc_catalog')
 ALL_EXTENSIONS = REQUIRED_EXTENSIONS + OPTIONAL_EXTENSIONS
 PLATFORMS = {
@@ -20,6 +20,8 @@ PLATFORMS = {
 
 
 def extension_filename(logical: str) -> str:
+    if logical == 'pg_adapter':
+        return 'pg_adapter.duckdb_extension'
     return f'{logical}_scanner.duckdb_extension'
 
 

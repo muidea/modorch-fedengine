@@ -546,6 +546,23 @@ fn scoped_relation_statistics(scope: &MetadataScope) -> String {
         }
     )
 }
+fn parse_pg_bool_literal(e: &Expr) -> Result<Option<bool>> {
+    match e {
+        Expr::Value(v) => match &v.value {
+            Value::Boolean(b) => Ok(Some(*b)),
+            Value::SingleQuotedString(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "yes" | "y" | "on" | "1" => Ok(Some(true)),
+                "false" | "f" | "no" | "n" | "off" | "0" => Ok(Some(false)),
+                _ => Err(EngineError::new(
+                    "22P02",
+                    format!("invalid input syntax for type boolean: {s:?}"),
+                )),
+            },
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
 fn session_function(
     name: &str,
     a: &[&Expr],
@@ -565,7 +582,7 @@ fn session_function(
         ("pg_backend_pid", 0) => pid.to_string(),
         ("current_schemas", 1) => {
             let mut paths = paths;
-            if matches!(a[0],Expr::Value(v) if v.value==Value::Boolean(true))
+            if parse_pg_bool_literal(a[0])? == Some(true)
                 && !paths.iter().any(|p| p == "pg_catalog")
             {
                 paths.insert(0, "pg_catalog".into());
@@ -583,15 +600,14 @@ fn session_function(
             let name = string(a[0]).ok_or_else(|| {
                 EngineError::unsupported("current_setting requires a literal parameter name")
             })?;
+            let missing_ok = if a.len() == 2 {
+                parse_pg_bool_literal(a[1])?
+            } else {
+                None
+            };
             match setting(session, scope, name) {
                 Ok(v) => quote_literal(&v),
-                Err(e)
-                    if a.len() == 2
-                        && matches!(a[1],Expr::Value(v) if v.value==Value::Boolean(true)) =>
-                {
-                    let _ = e;
-                    "NULL::VARCHAR".into()
-                }
+                Err(_) if missing_ok == Some(true) => "NULL::VARCHAR".into(),
                 Err(e) => return Err(e),
             }
         }
@@ -679,7 +695,7 @@ impl Visitor for Classify {
         }
         if let Expr::Function(f) = e
             && let Ok(name) = function_name(f)
-            && (name.starts_with("pg_")
+            && ((name.starts_with("pg_") && name != "pg_typeof")
                 || matches!(
                     name.as_str(),
                     "version"
@@ -810,11 +826,15 @@ pub fn plan_with_parameters(
                 "mixed system catalog and business relations are unsupported",
             ));
         }
-        let flow = visit_expressions_mut(&mut statement, |e| {
-            if let Expr::Function(f) = e
-                && let Ok(name) = function_name(f)
-                && matches!(
-                    name.as_str(),
+        struct BusinessSessionRewrite<'a> {
+            session: &'a SessionContext,
+            scope: &'a MetadataScope,
+            pid: i32,
+        }
+        impl BusinessSessionRewrite<'_> {
+            fn is_session_fn(name: &str) -> bool {
+                matches!(
+                    name,
                     "version"
                         | "current_database"
                         | "current_catalog"
@@ -826,21 +846,49 @@ pub fn plan_with_parameters(
                         | "session_user"
                         | "user"
                 )
-            {
-                let replacement = attempt!(session_function(
-                    &name,
-                    &attempt!(args(f)),
-                    session,
-                    scope,
-                    pid
-                ));
-                if let Some(sql) = replacement {
-                    *e = attempt!(parse_expr(&sql));
-                }
             }
-            ControlFlow::<EngineError>::Continue(())
-        });
-        if let ControlFlow::Break(e) = flow {
+        }
+        impl VisitorMut for BusinessSessionRewrite<'_> {
+            type Break = EngineError;
+            fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+                for item in &mut select.projection {
+                    if let SelectItem::UnnamedExpr(Expr::Function(f)) = item
+                        && let Ok(name) = function_name(f)
+                        && Self::is_session_fn(&name)
+                    {
+                        *item = SelectItem::ExprWithAlias {
+                            expr: Expr::Function(f.clone()),
+                            alias: Ident::with_quote('"', name),
+                        };
+                    }
+                }
+                ControlFlow::Continue(())
+            }
+            fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+                if let Expr::Function(f) = e
+                    && let Ok(name) = function_name(f)
+                    && Self::is_session_fn(&name)
+                {
+                    let replacement = attempt!(session_function(
+                        &name,
+                        &attempt!(args(f)),
+                        self.session,
+                        self.scope,
+                        self.pid
+                    ));
+                    if let Some(sql) = replacement {
+                        *e = attempt!(parse_expr(&sql));
+                    }
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let mut bs = BusinessSessionRewrite {
+            session,
+            scope,
+            pid,
+        };
+        if let ControlFlow::Break(e) = VisitMut::visit(&mut statement, &mut bs) {
             return Err(e);
         }
         return Ok(CompatibilityPlan::Business(statement.to_string()));

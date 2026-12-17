@@ -185,6 +185,13 @@ impl Analyzer {
                 !matches!(
                     s,
                     Statement::Query(_) | Statement::Set(_) | Statement::Reset(_)
+                ) && !matches!(
+                    s,
+                    Statement::Explain {
+                        describe_alias: DescribeAlias::Explain,
+                        statement,
+                        ..
+                    } if matches!(statement.as_ref(), Statement::Query(_))
                 )
             })
         {
@@ -210,6 +217,9 @@ impl Analyzer {
             ));
         }
         let mut statement = parsed.remove(0);
+        if let Statement::Explain { .. } = &statement {
+            validate_explain_statement(&mut statement)?;
+        }
         let (kind, action, command) = classify(&statement)?;
         let mut binder = Binder::new(self);
         let mut primary = None;
@@ -770,9 +780,187 @@ pub(crate) fn parse_reindex_index(sql: &str) -> Result<Option<ObjectName>> {
     }
     Ok(Some(ObjectName(parts)))
 }
+fn parse_explain_bool_arg(arg: Option<&Expr>) -> Result<bool> {
+    let Some(expr) = arg else {
+        return Ok(true);
+    };
+    match expr {
+        Expr::Value(v) => match &v.value {
+            Value::Boolean(b) => Ok(*b),
+            Value::Number(s, _) => match s.as_str() {
+                "1" => Ok(true),
+                "0" => Ok(false),
+                _ => Err(EngineError::new(
+                    "22023",
+                    format!("EXPLAIN ANALYZE requires a boolean argument, got {s}"),
+                )),
+            },
+            Value::SingleQuotedString(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "on" | "yes" | "1" => Ok(true),
+                "false" | "f" | "off" | "no" | "0" => Ok(false),
+                _ => Err(EngineError::new(
+                    "22023",
+                    "EXPLAIN ANALYZE requires a boolean argument",
+                )),
+            },
+            _ => Err(EngineError::new(
+                "22023",
+                "EXPLAIN ANALYZE requires a boolean argument",
+            )),
+        },
+        Expr::Identifier(i) => match i.value.trim().to_ascii_lowercase().as_str() {
+            "true" | "t" | "on" | "yes" | "1" => Ok(true),
+            "false" | "f" | "off" | "no" | "0" => Ok(false),
+            _ => Err(EngineError::new(
+                "22023",
+                "EXPLAIN ANALYZE requires a boolean argument",
+            )),
+        },
+        _ => Err(EngineError::new(
+            "22023",
+            "EXPLAIN ANALYZE requires a boolean argument",
+        )),
+    }
+}
+
+fn parse_explain_string_arg(arg: Option<&Expr>) -> Option<String> {
+    match arg? {
+        Expr::Value(v) => match &v.value {
+            Value::SingleQuotedString(s) => Some(s.clone()),
+            _ => None,
+        },
+        Expr::Identifier(i) => Some(i.value.clone()),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_explain_statement(stmt: &mut Statement) -> Result<()> {
+    let Statement::Explain {
+        describe_alias,
+        analyze,
+        verbose,
+        query_plan,
+        estimate,
+        statement,
+        format,
+        options,
+    } = stmt
+    else {
+        return Ok(());
+    };
+    if *describe_alias != DescribeAlias::Explain {
+        return Err(EngineError::unsupported("only EXPLAIN is enabled"));
+    }
+    if !matches!(statement.as_ref(), Statement::Query(_)) {
+        return Err(EngineError::unsupported(
+            "EXPLAIN only supports SELECT statements",
+        ));
+    }
+    if *query_plan || *estimate || *verbose {
+        return Err(EngineError::unsupported("EXPLAIN option is not supported"));
+    }
+    let mut analyze_enabled = *analyze;
+    let mut format_value: Option<String> = None;
+    if let Some(fmt_kind) = format {
+        let raw = match fmt_kind {
+            AnalyzeFormatKind::Keyword(f) | AnalyzeFormatKind::Assignment(f) => f.to_string(),
+        };
+        let norm = raw.to_ascii_lowercase();
+        if !matches!(norm.as_str(), "text" | "json" | "graphviz") {
+            return Err(EngineError::unsupported(format!(
+                "EXPLAIN FORMAT {raw:?} is not supported"
+            )));
+        }
+        format_value = Some(norm);
+    }
+    if let Some(opts) = options {
+        let mut analyze_set = *analyze;
+        let mut format_set = format_value.is_some();
+        for opt in opts {
+            let name = opt.name.value.to_ascii_lowercase();
+            match name.as_str() {
+                "analyze" => {
+                    if analyze_set {
+                        return Err(EngineError::new(
+                            "22023",
+                            "EXPLAIN ANALYZE can not be provided more than once",
+                        ));
+                    }
+                    analyze_set = true;
+                    analyze_enabled = parse_explain_bool_arg(opt.arg.as_ref())?;
+                }
+                "format" => {
+                    if format_set {
+                        return Err(EngineError::new(
+                            "22023",
+                            "EXPLAIN FORMAT can not be provided more than once",
+                        ));
+                    }
+                    format_set = true;
+                    let Some(val) = parse_explain_string_arg(opt.arg.as_ref()) else {
+                        return Err(EngineError::new(
+                            "22023",
+                            "EXPLAIN FORMAT requires a string argument",
+                        ));
+                    };
+                    let norm = val.trim().to_ascii_lowercase();
+                    if !matches!(
+                        norm.as_str(),
+                        "default" | "text" | "json" | "html" | "graphviz" | "yaml"
+                    ) {
+                        return Err(EngineError::unsupported(format!(
+                            "EXPLAIN FORMAT {val:?} is not supported"
+                        )));
+                    }
+                    if norm != "default" {
+                        format_value = Some(norm);
+                    }
+                }
+                _ => {
+                    return Err(EngineError::unsupported(format!(
+                        "EXPLAIN option {:?} is not supported",
+                        opt.name.value
+                    )));
+                }
+            }
+        }
+    }
+    *analyze = false;
+    *verbose = false;
+    *query_plan = false;
+    *estimate = false;
+    *format = None;
+    let mut normalized = Vec::new();
+    if analyze_enabled {
+        normalized.push(UtilityOption {
+            name: Ident::new("ANALYZE"),
+            arg: None,
+        });
+    }
+    if let Some(fmt) = format_value {
+        normalized.push(UtilityOption {
+            name: Ident::new("FORMAT"),
+            arg: Some(Expr::Identifier(Ident::new(fmt.to_ascii_uppercase()))),
+        });
+    }
+    *options = if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    };
+    Ok(())
+}
+
 pub(super) fn classify(s: &Statement) -> Result<(Kind, String, String)> {
     let (k, a, c) = match s {
         Statement::Query(_) => (Kind::Query, "SELECT", "SELECT"),
+        Statement::Explain {
+            describe_alias: DescribeAlias::Explain,
+            statement,
+            ..
+        } if matches!(statement.as_ref(), Statement::Query(_)) => {
+            (Kind::Query, "SELECT", "EXPLAIN")
+        }
         Statement::Insert(_) => (Kind::Insert, "INSERT", "INSERT"),
         Statement::Update(_) => (Kind::Update, "UPDATE", "UPDATE"),
         Statement::Delete(_) => (Kind::Delete, "DELETE", "DELETE"),

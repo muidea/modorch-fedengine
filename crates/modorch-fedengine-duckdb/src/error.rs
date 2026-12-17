@@ -3,6 +3,92 @@ use modorch_fedengine_core::EngineError;
 pub(super) fn fw(e: EngineError) -> FrameworkError {
     FrameworkError::InvalidConfig(e.to_string())
 }
+fn first_diagnostic_line(msg: &str) -> &str {
+    msg.lines().next().unwrap_or("").trim()
+}
+
+fn parse_string_conversion_error(line: &str) -> Option<(&str, &str)> {
+    let idx = line.find("could not convert string ")?;
+    let rest = &line[idx + "could not convert string ".len()..];
+    let quote = rest.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+    let inner = &rest[quote.len_utf8()..];
+    let sep_token = format!("{quote} to ");
+    let sep = inner.rfind(&sep_token)?;
+    let raw_val = inner[..sep].trim();
+    let dest_type = inner[sep + sep_token.len()..].trim();
+    if dest_type.is_empty() {
+        return None;
+    }
+    Some((raw_val, dest_type))
+}
+
+fn is_signed_integer_syntax(s: &str) -> bool {
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_decimal_number_syntax(s: &str) -> bool {
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if s.is_empty() {
+        return false;
+    }
+    let (mantissa, exp) = match s.find(['e', 'E']) {
+        Some(pos) => (&s[..pos], Some(&s[pos + 1..])),
+        None => (s, None),
+    };
+    if let Some(exp) = exp
+        && !is_signed_integer_syntax(exp)
+    {
+        return false;
+    }
+    let mut parts = mantissa.split('.');
+    let int_part = parts.next().unwrap_or("");
+    let frac_part = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    match frac_part {
+        None => !int_part.is_empty() && int_part.bytes().all(|b| b.is_ascii_digit()),
+        Some(frac) => {
+            (!int_part.is_empty() || !frac.is_empty())
+                && int_part.bytes().all(|b| b.is_ascii_digit())
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        }
+    }
+}
+
+fn is_string_numeric_overflow(line: &str) -> bool {
+    let Some((raw_val, dest_type)) = parse_string_conversion_error(line) else {
+        return false;
+    };
+    let base = dest_type
+        .split('(')
+        .next()
+        .unwrap_or(dest_type)
+        .trim()
+        .to_ascii_uppercase();
+    match base.as_str() {
+        "INT8" | "TINYINT" | "INT16" | "SMALLINT" | "INT32" | "INTEGER" | "INT64" | "BIGINT"
+        | "INT128" | "HUGEINT" | "UINT8" | "UTINYINT" | "UINT16" | "USMALLINT" | "UINT32"
+        | "UINTEGER" | "UINT64" | "UBIGINT" | "UINT128" | "UHUGEINT" => {
+            is_signed_integer_syntax(raw_val)
+        }
+        "FLOAT" | "DOUBLE" | "DECIMAL" | "NUMERIC" => is_decimal_number_syntax(raw_val),
+        _ => false,
+    }
+}
+
+fn is_cast_out_of_range(line: &str) -> bool {
+    (line.contains("can't be cast because the value is out of range")
+        || (line.starts_with("conversion error: casting value ")
+            && line.contains("value is out of range"))
+        || (line.starts_with("invalid input error: casting value ")
+            && line.contains("value is out of range"))
+        || line.contains("out of range error")
+        || is_string_numeric_overflow(line))
+        && !line.is_empty()
+}
+
 pub(super) fn engine_error(e: duckdb::Error) -> EngineError {
     // DuckDB errors can embed SQL, ATTACH credentials or remote diagnostics. Never expose them verbatim.
     match &e {
@@ -18,7 +104,8 @@ pub(super) fn engine_error(e: duckdb::Error) -> EngineError {
         }
         _ => {}
     }
-    let text = e.to_string().to_lowercase();
+    let raw = e.to_string();
+    let text = first_diagnostic_line(&raw).to_lowercase();
     let (code, message) = if text.starts_with("invalid input error: __fed_pg_division_by_zero")
         || text.starts_with("divide by zero error:")
     {
@@ -58,14 +145,30 @@ pub(super) fn engine_error(e: duckdb::Error) -> EngineError {
             "0A000",
             "exact PostgreSQL numeric division is not implemented",
         )
-    } else if (text.contains("conversion error") && text.contains("out of range"))
-        || text.contains("out of range error")
-    {
+    } else if text.starts_with(
+        "invalid input error: more than one row returned by a subquery used as an expression",
+    ) {
+        (
+            "21000",
+            "more than one row returned by a subquery used as an expression",
+        )
+    } else if text.starts_with("binder error:") && text.contains("ambiguous reference to column") {
+        ("42702", "column reference is ambiguous")
+    } else if text.starts_with("binder error:") && text.contains("cannot compare values of type ") {
+        ("42883", "operator does not exist for the supplied types")
+    } else if text.starts_with("binder error:") && text.contains("cannot combine types of ") {
+        ("42804", "types cannot be matched")
+    } else if is_cast_out_of_range(&text) {
         ("22003", "numeric value out of range")
-    } else if text.contains("conversion error") && text.contains("could not convert string") {
+    } else if (text.starts_with("conversion error:") || text.starts_with("invalid input error:"))
+        && parse_string_conversion_error(&text).is_some()
+    {
         ("22P02", "invalid input syntax for the requested type")
-    } else if text.starts_with("invalid input error:")
-        && (text.contains("could not convert") || text.contains("unimplemented type for cast"))
+    } else if text.starts_with("conversion error:")
+        || (text.starts_with("invalid input error:")
+            && (text.contains("could not convert")
+                || text.contains("unimplemented type for cast")
+                || text.contains("type error:")))
     {
         ("22000", "data conversion failed during execution")
     } else if text.contains("interrupt") {
@@ -137,6 +240,7 @@ pub(super) fn map_sqlstate(code: &str) -> &'static str {
         "08006" => "08006",
         "08P01" => "08P01",
         "0A000" => "0A000",
+        "21000" => "21000",
         "22000" => "22000",
         "22001" => "22001",
         "22003" => "22003",
@@ -226,5 +330,44 @@ mod tests {
             ),
         );
         assert_ne!(engine_error(fqe_syntax).sqlstate, "23000");
+
+        for (msg, expected_state) in [
+            (
+                "Invalid Input Error: More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row",
+                "21000",
+            ),
+            (
+                "Binder Error: Ambiguous reference to column name \"id\" (use: \"t1.id\" or \"t2.id\")",
+                "42702",
+            ),
+            (
+                "Binder Error: Cannot compare values of type INTEGER and VARCHAR",
+                "42883",
+            ),
+            (
+                "Binder Error: Cannot combine types of BIGINT and BOOLEAN",
+                "42804",
+            ),
+            (
+                "Conversion Error: Could not convert string '99999999999999999999' to INT32",
+                "22003",
+            ),
+            (
+                "Conversion Error: Could not convert string 'abc' to INT32",
+                "22P02",
+            ),
+            (
+                "Invalid Input Error: Could not convert string '99999999999999999999' to DECIMAL(10,2)",
+                "22003",
+            ),
+            ("Out of Range Error: numeric field overflow", "22003"),
+            (
+                "Binder Error: Some unrelated binder failure\nLINE 1: SELECT 'permission denied'",
+                "XX000",
+            ),
+        ] {
+            let err = duckdb::Error::DuckDBFailure(duckdb::ffi::Error::new(1), Some(msg.into()));
+            assert_eq!(engine_error(err).sqlstate, expected_state, "{msg}");
+        }
     }
 }

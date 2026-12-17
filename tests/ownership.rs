@@ -17,6 +17,7 @@ use std::{
 use tokio_postgres::{Client, NoTls};
 
 const WAIT: Duration = Duration::from_secs(15);
+const REBUILD_WAIT: Duration = Duration::from_secs(30);
 const LOCK_KEY: i64 = 8_008_008;
 
 #[derive(Clone)]
@@ -681,13 +682,17 @@ async fn supervised_instance_rebuild_drains_io_and_invalidates_sessions_and_capa
         .query_one("SELECT pg_advisory_unlock($1)", &[&LOCK_KEY])
         .await
         .unwrap();
-    wait_for(|| {
-        engine.app.health().ready
+    tokio::time::timeout(REBUILD_WAIT, async {
+        while !(engine.app.health().ready
             && engine.app.health().components[&ComponentRef::initiator("duckdb-instance")]
                 .generation
-                == 1
+                == 1)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     })
-    .await;
+    .await
+    .unwrap();
     assert!(
         tokio::time::timeout(WAIT, &mut write)
             .await

@@ -42,7 +42,17 @@ fn is_show_timezone_statement(s: &Statement) -> bool {
 impl Visitor for ReadOnly {
     type Break = EngineError;
     fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<Self::Break> {
-        if !matches!(s, Statement::Query(_)) && !is_show_timezone_statement(s) {
+        if !matches!(s, Statement::Query(_))
+            && !is_show_timezone_statement(s)
+            && !matches!(
+                s,
+                Statement::Explain {
+                    describe_alias: sqlparser::ast::DescribeAlias::Explain,
+                    statement,
+                    ..
+                } if matches!(statement.as_ref(), Statement::Query(_))
+            )
+        {
             return ControlFlow::Break(EngineError::unsupported(
                 "SQL debugger accepts one read-only query",
             ));

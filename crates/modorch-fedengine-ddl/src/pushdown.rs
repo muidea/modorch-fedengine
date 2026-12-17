@@ -28,10 +28,19 @@ pub fn rewrite_with_timezone(
     if statements.len() != 1 {
         return Ok(sql.to_string());
     }
-    let Statement::Query(query) = &mut statements[0] else {
-        return Ok(sql.to_string());
+    let mut explain_wrapper = false;
+    let query: &mut Query = match &mut statements[0] {
+        Statement::Query(q) => q.as_mut(),
+        Statement::Explain { statement, .. } => {
+            let Statement::Query(q) = statement.as_mut() else {
+                return Ok(sql.to_string());
+            };
+            explain_wrapper = true;
+            q.as_mut()
+        }
+        _ => return Ok(sql.to_string()),
     };
-    let has_param_or_decode = visit_expressions(query.as_ref(), |expr| {
+    let has_param_or_decode = visit_expressions(&*query, |expr| {
         if let Expr::Value(v) = expr
             && matches!(v.value, Value::Placeholder(_))
         {
@@ -45,7 +54,7 @@ pub fn rewrite_with_timezone(
         ControlFlow::Continue(())
     })
     .is_break();
-    let has_timezone_fn = visit_expressions(query.as_ref(), |expr| match expr {
+    let has_timezone_fn = visit_expressions(&*query, |expr| match expr {
         Expr::AtTimeZone { .. } => ControlFlow::Break(()),
         Expr::Function(f)
             if f.name
@@ -73,6 +82,13 @@ pub fn rewrite_with_timezone(
             ))
         && let Some(rewritten) = try_single_source_pushdown(query, source)?
     {
+        if explain_wrapper {
+            let mut parsed = Analyzer::parse(&rewritten)?;
+            if let Some(Statement::Query(rewritten_query)) = parsed.pop() {
+                *query = *rewritten_query;
+                return Ok(statements.remove(0).to_string());
+            }
+        }
         return Ok(rewritten);
     }
     if sources.iter().any(|id| {
@@ -272,23 +288,10 @@ fn try_single_source_pushdown(
         return Ok(None);
     }
     if source.kind.is_mysql_family() {
-        let starrocks = source.kind == DataSourceKind::Starrocks;
-        let has_cast = has_expr(query, |e| matches!(e, Expr::Cast { .. }));
-        if !starrocks {
-            if has_cast || !mysql_remote_compatible(query) {
-                return Ok(None);
-            }
-        } else {
-            let has_json_cast = has_expr(
-                query,
-                |e| matches!(e, Expr::Cast { data_type, .. } if is_json_cast_type(data_type)),
-            );
-            if has_json_cast {
-                // Keep JSON casts on DuckDB while still validating non-JSON casts against
-                // StarRocks pushdown compatibility.
-                validate_starrocks_casts_excluding_json(query)?;
-                return Ok(None);
-            }
+        if !mysql_family_remote_compatible(query) {
+            return Ok(None);
+        }
+        if source.kind == DataSourceKind::Starrocks {
             rewrite_starrocks_query(query)?;
         }
     }
@@ -379,178 +382,166 @@ fn collect_single_source_info(
     });
 }
 
-fn has_expr(query: &Query, pred: impl Fn(&Expr) -> bool + Copy) -> bool {
-    visit_expressions(query, |e| {
-        if pred(e) {
-            ControlFlow::Break(())
-        } else {
+fn mysql_family_remote_compatible(query: &Query) -> bool {
+    struct Checker {
+        ok: bool,
+    }
+    impl Visitor for Checker {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            if q.with.as_ref().is_some_and(|w| w.recursive)
+                || q.order_by.is_some()
+                || matches!(q.body.as_ref(), SetExpr::SetOperation { .. })
+            {
+                self.ok = false;
+                return ControlFlow::Break(());
+            }
             ControlFlow::Continue(())
         }
-    })
-    .is_break()
-}
-
-fn mysql_remote_compatible(query: &Query) -> bool {
-    if let Some(order) = &query.order_by
-        && let OrderByKind::Expressions(exprs) = &order.kind
-        && exprs.iter().any(|e| e.options.nulls_first.is_some())
-    {
-        return false;
-    }
-    let mut ok = true;
-    let _ = visit_expressions(query, |expr| {
-        match expr {
-            Expr::GroupingSets(_) | Expr::Cube(_) | Expr::Rollup(_) => {
-                ok = false;
+        fn pre_visit_select(&mut self, s: &Select) -> ControlFlow<()> {
+            if matches!(s.distinct, Some(Distinct::On(_))) || !s.named_window.is_empty() {
+                self.ok = false;
                 return ControlFlow::Break(());
             }
-            Expr::Function(f)
-                if Analyzer::parts(&f.name).is_ok_and(|parts| {
-                    parts.len() == 1 && parts[0].eq_ignore_ascii_case("date_trunc")
-                        || (parts.len() == 2
-                            && parts[0].eq_ignore_ascii_case("pg_catalog")
-                            && parts[1].eq_ignore_ascii_case("date_trunc"))
-                }) =>
+            if let GroupByExpr::Expressions(_, modifiers) = &s.group_by
+                && !modifiers.is_empty()
             {
-                ok = false;
+                self.ok = false;
                 return ControlFlow::Break(());
             }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    });
-    if !ok {
-        return false;
-    }
-    if let SetExpr::Select(s) = query.body.as_ref() {
-        for twj in &s.from {
-            for join in &twj.joins {
-                if matches!(
-                    join.join_operator,
-                    JoinOperator::FullOuter(_)
-                        | JoinOperator::CrossJoin(_)
-                        | JoinOperator::StraightJoin(_)
-                ) {
-                    return false;
+            for twj in &s.from {
+                for join in &twj.joins {
+                    if matches!(
+                        join.join_operator,
+                        JoinOperator::FullOuter(_)
+                            | JoinOperator::CrossJoin(_)
+                            | JoinOperator::StraightJoin(_)
+                    ) {
+                        self.ok = false;
+                        return ControlFlow::Break(());
+                    }
                 }
             }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            match factor {
+                TableFactor::Derived { lateral: true, .. }
+                | TableFactor::Function { .. }
+                | TableFactor::Table { args: Some(_), .. }
+                | TableFactor::UNNEST { .. } => {
+                    self.ok = false;
+                    return ControlFlow::Break(());
+                }
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => {
+                    for join in &table_with_joins.joins {
+                        if matches!(
+                            join.join_operator,
+                            JoinOperator::FullOuter(_)
+                                | JoinOperator::CrossJoin(_)
+                                | JoinOperator::StraightJoin(_)
+                        ) {
+                            self.ok = false;
+                            return ControlFlow::Break(());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Cast { .. }
+                | Expr::IsTrue(_)
+                | Expr::IsFalse(_)
+                | Expr::IsUnknown(_)
+                | Expr::IsNotTrue(_)
+                | Expr::IsNotFalse(_)
+                | Expr::IsNotUnknown(_)
+                | Expr::IsDistinctFrom(_, _)
+                | Expr::IsNotDistinctFrom(_, _)
+                | Expr::ILike { .. }
+                | Expr::AnyOp { .. }
+                | Expr::AllOp { .. }
+                | Expr::Subquery(_)
+                | Expr::InSubquery { .. }
+                | Expr::InUnnest { .. }
+                | Expr::Array(_)
+                | Expr::Tuple(_)
+                | Expr::GroupingSets(_)
+                | Expr::Cube(_)
+                | Expr::Rollup(_) => {
+                    self.ok = false;
+                    return ControlFlow::Break(());
+                }
+                Expr::BinaryOp { op, .. } => {
+                    if !matches!(
+                        op,
+                        BinaryOperator::Eq
+                            | BinaryOperator::NotEq
+                            | BinaryOperator::Lt
+                            | BinaryOperator::LtEq
+                            | BinaryOperator::Gt
+                            | BinaryOperator::GtEq
+                            | BinaryOperator::And
+                            | BinaryOperator::Or
+                    ) {
+                        self.ok = false;
+                        return ControlFlow::Break(());
+                    }
+                }
+                Expr::Function(f) => {
+                    let has_arg_clauses = match &f.args {
+                        FunctionArguments::List(l) => !l.clauses.is_empty(),
+                        FunctionArguments::None => false,
+                        FunctionArguments::Subquery(_) => true,
+                    };
+                    let allowed_name = Analyzer::parts(&f.name).is_ok_and(|parts| {
+                        parts.len() == 1
+                            && matches!(
+                                parts[0].to_ascii_lowercase().as_str(),
+                                "count"
+                                    | "sum"
+                                    | "avg"
+                                    | "min"
+                                    | "max"
+                                    | "coalesce"
+                                    | "nullif"
+                                    | "abs"
+                                    | "lower"
+                                    | "upper"
+                            )
+                    });
+                    if f.over.is_some()
+                        || f.filter.is_some()
+                        || !f.within_group.is_empty()
+                        || has_arg_clauses
+                        || !allowed_name
+                    {
+                        self.ok = false;
+                        return ControlFlow::Break(());
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
         }
     }
-    true
+    let mut checker = Checker { ok: true };
+    let _ = Visit::visit(query, &mut checker);
+    checker.ok
 }
 
 fn rewrite_starrocks_query(query: &mut Query) -> Result<()> {
-    if let Some(order) = &mut query.order_by
-        && let OrderByKind::Expressions(exprs) = &mut order.kind
-    {
-        for expr in exprs {
-            expr.options.nulls_first = None;
-        }
-    }
     if let SetExpr::Select(select) = query.body.as_mut() {
         for twj in &mut select.from {
             rewrite_starrocks_joins(twj)?;
         }
     }
-    let flow = visit_expressions_mut(query, |expr| {
-        if let Expr::Cast { data_type, .. } = expr {
-            let mapped = match starrocks_cast_type(data_type) {
-                Ok(t) => t,
-                Err(e) => return ControlFlow::Break(e),
-            };
-            *data_type = mapped;
-        }
-        ControlFlow::Continue(())
-    });
-    if let ControlFlow::Break(e) = flow {
-        return Err(e);
-    }
     Ok(())
-}
-
-fn is_json_cast_type(ty: &DataType) -> bool {
-    match ty {
-        DataType::JSON => true,
-        DataType::Custom(name, modifiers) if modifiers.is_empty() => Analyzer::parts(name)
-            .is_ok_and(|parts| {
-                matches!(
-                    parts.as_slice(),
-                    [t] if t == "json"
-                ) || matches!(
-                    parts.as_slice(),
-                    [s, t] if s == "pg_catalog" && t == "json"
-                )
-            }),
-        _ => false,
-    }
-}
-
-fn validate_starrocks_casts_excluding_json(query: &mut Query) -> Result<()> {
-    let flow = visit_expressions_mut(query, |expr| {
-        if let Expr::Cast { data_type, .. } = expr
-            && !is_json_cast_type(data_type)
-            && let Err(e) = starrocks_cast_type(data_type)
-        {
-            return ControlFlow::Break(e);
-        }
-        ControlFlow::Continue(())
-    });
-    if let ControlFlow::Break(e) = flow {
-        return Err(e);
-    }
-    Ok(())
-}
-
-fn starrocks_cast_type(ty: &DataType) -> Result<DataType> {
-    let mapped = match ty {
-        DataType::Numeric(ExactNumberInfo::PrecisionAndScale(p, s))
-        | DataType::Decimal(ExactNumberInfo::PrecisionAndScale(p, s))
-            if *p >= 1 && *p <= 38 && *s >= 0 && *s <= *p as i64 =>
-        {
-            format!("DECIMAL({p},{s})")
-        }
-        DataType::Numeric(ExactNumberInfo::Precision(p))
-        | DataType::Decimal(ExactNumberInfo::Precision(p))
-            if *p >= 1 && *p <= 38 =>
-        {
-            format!("DECIMAL({p},0)")
-        }
-        DataType::Varchar(Some(CharacterLength::IntegerLength { length, .. })) => {
-            format!("VARCHAR({length})")
-        }
-        DataType::Char(Some(CharacterLength::IntegerLength { length, .. })) => {
-            format!("CHAR({length})")
-        }
-        DataType::Text | DataType::String(_) | DataType::Varchar(None) => "VARCHAR".into(),
-        DataType::Char(None) | DataType::Character(None) => "CHAR".into(),
-        DataType::SmallInt(_) | DataType::Int2(_) => "SMALLINT".into(),
-        DataType::Int(_) | DataType::Integer(_) | DataType::Int4(_) => "INT".into(),
-        DataType::BigInt(_) | DataType::Int8(_) => "BIGINT".into(),
-        DataType::Boolean | DataType::Bool => "BOOLEAN".into(),
-        DataType::Float4 | DataType::Real => "FLOAT".into(),
-        DataType::Float8 | DataType::Double(_) | DataType::DoublePrecision => "DOUBLE".into(),
-        DataType::Date => "DATE".into(),
-        DataType::Time(_, TimezoneInfo::None) => "TIME".into(),
-        DataType::Timestamp(_, TimezoneInfo::None) | DataType::Datetime(_) => "DATETIME".into(),
-        _ => {
-            return Err(EngineError::unsupported(
-                "StarRocks single-source cast type is not supported",
-            ));
-        }
-    };
-    let mut parsed = Analyzer::parse(&format!("SELECT CAST(1 AS {mapped})"))?;
-    let Statement::Query(q) = parsed.remove(0) else {
-        unreachable!()
-    };
-    let SetExpr::Select(s) = *q.body else {
-        unreachable!()
-    };
-    let SelectItem::UnnamedExpr(Expr::Cast { data_type, .. }) =
-        s.projection.into_iter().next().unwrap()
-    else {
-        unreachable!()
-    };
-    Ok(data_type)
 }
 
 fn rewrite_starrocks_joins(twj: &mut TableWithJoins) -> Result<()> {
@@ -895,18 +886,10 @@ mod tests {
 
         let mut sr = BTreeSet::new();
         sr.insert(DataSourceId("s1".into()));
-        let sr_sql = rewrite(
-            "SELECT CAST(sr_src.sales.orders.id AS BIGINT) FROM sr_src.sales.orders ORDER BY 1 NULLS LAST",
-            &sr,
-            &defs,
-        )
-        .unwrap();
-        assert!(sr_sql.contains("mysql_query('sr_src',"), "{sr_sql}");
-        assert!(
-            sr_sql.contains("CAST(`sales`.`orders`.`id` AS BIGINT)"),
-            "{sr_sql}"
-        );
-        assert!(!sr_sql.contains("NULLS LAST"), "{sr_sql}");
+        let sr_local = "SELECT CAST(sr_src.sales.orders.id AS BIGINT) FROM sr_src.sales.orders ORDER BY 1 NULLS LAST";
+        let sr_sql = rewrite(sr_local, &sr, &defs).unwrap();
+        assert_eq!(sr_sql, sr_local, "{sr_sql}");
+        assert!(sr_sql.contains("NULLS LAST"), "{sr_sql}");
 
         let sr_join = rewrite(
             "SELECT a.id FROM sr_src.sales.a JOIN sr_src.sales.b USING (id)",
@@ -914,6 +897,7 @@ mod tests {
             &defs,
         )
         .unwrap();
+        assert!(sr_join.contains("mysql_query('sr_src',"), "{sr_join}");
         assert!(sr_join.contains("ON `a`.`id` = `b`.`id`"), "{sr_join}");
     }
 
@@ -941,24 +925,40 @@ mod tests {
     }
 
     #[test]
-    fn starrocks_rejects_unsupported_interval_cast_and_preserves_parameterized_local() {
-        let defs = vec![source("s1", DataSourceKind::Starrocks, "sr_src")];
+    fn starrocks_and_mysql_route_casts_and_pg_exprs_local_while_preserving_parameterized_local() {
+        let defs = vec![
+            source("s1", DataSourceKind::Starrocks, "sr_src"),
+            source("m1", DataSourceKind::Mysql, "my_src"),
+        ];
         let mut sr = BTreeSet::new();
         sr.insert(DataSourceId("s1".into()));
-        let err = rewrite(
+        let mut my = BTreeSet::new();
+        my.insert(DataSourceId("m1".into()));
+
+        for sql in [
             "SELECT CAST('1 day' AS INTERVAL) FROM sr_src.sales.t",
-            &sr,
-            &defs,
-        )
-        .unwrap_err();
-        assert_eq!(err.sqlstate, "0A000");
+            "SELECT CAST(sr_src.sales.t.ts AS TIMESTAMPTZ) FROM sr_src.sales.t",
+            "SELECT CAST(sr_src.sales.t.v AS JSON), CAST('1 day' AS INTERVAL) FROM sr_src.sales.t",
+        ] {
+            assert_eq!(rewrite(sql, &sr, &defs).unwrap(), sql);
+        }
 
         let param_sql = "SELECT sr_src.sales.t.id FROM sr_src.sales.t WHERE sr_src.sales.t.id = $1";
         assert_eq!(rewrite(param_sql, &sr, &defs).unwrap(), param_sql);
+
+        for local_sql in [
+            "SELECT my_src.sales.t.a + 1 FROM my_src.sales.t",
+            "SELECT my_src.sales.t.name FROM my_src.sales.t WHERE my_src.sales.t.name ILIKE '%a%'",
+            "SELECT my_src.sales.t.id FROM my_src.sales.t ORDER BY 1 DESC",
+            "SELECT DISTINCT ON (my_src.sales.t.a) my_src.sales.t.b FROM my_src.sales.t",
+            "SELECT sum(my_src.sales.t.a) OVER (PARTITION BY my_src.sales.t.b) FROM my_src.sales.t",
+        ] {
+            assert_eq!(rewrite(local_sql, &my, &defs).unwrap(), local_sql);
+        }
     }
 
     #[test]
-    fn starrocks_keeps_json_cast_local_and_still_rejects_interval_cast() {
+    fn starrocks_keeps_json_cast_local() {
         let defs = vec![source("s1", DataSourceKind::Starrocks, "sr_src")];
         let mut sr = BTreeSet::new();
         sr.insert(DataSourceId("s1".into()));
@@ -969,14 +969,6 @@ mod tests {
         ] {
             assert_eq!(rewrite(json_sql, &sr, &defs).unwrap(), json_sql);
         }
-
-        let err = rewrite(
-            "SELECT CAST(sr_src.sales.t.v AS JSON), CAST('1 day' AS INTERVAL) FROM sr_src.sales.t",
-            &sr,
-            &defs,
-        )
-        .unwrap_err();
-        assert_eq!(err.sqlstate, "0A000");
     }
 
     #[test]

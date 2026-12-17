@@ -36,6 +36,7 @@ pub fn canonical_extension_key(logical: &str) -> &str {
     match logical {
         "postgres" | "greenplum" | "kingbasees" => "postgres",
         "mysql" | "mariadb" | "starrocks" => "mysql",
+        "pg_adapter" => "pg_adapter",
         "oracle" => "oracle",
         "sqlserver" => "sqlserver",
         "odbc_catalog" | "dameng" | "db2" | "hana" => "odbc_catalog",
@@ -44,7 +45,10 @@ pub fn canonical_extension_key(logical: &str) -> &str {
 }
 
 pub fn extension_module_name(logical: &str) -> String {
-    format!("{}_scanner", canonical_extension_key(logical))
+    match canonical_extension_key(logical) {
+        "pg_adapter" => "pg_adapter".to_owned(),
+        other => format!("{other}_scanner"),
+    }
 }
 
 pub fn extension_filename(logical: &str) -> String {

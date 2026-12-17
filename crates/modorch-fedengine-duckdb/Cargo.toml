@@ -16,6 +16,7 @@ modorch-fedengine-contract.workspace = true
 modorch-fedengine-pg-compat.workspace = true
 modorch-fedengine-datasource.workspace = true
 duckdb.workspace = true
+sqlparser.workspace = true
 modorch.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

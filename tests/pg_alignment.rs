@@ -1122,3 +1122,198 @@ async fn session_timezone_startup_set_reset_set_config_and_temporal_types() {
     task.await.unwrap();
     engine.shutdown_until_drained().await.unwrap();
 }
+
+#[tokio::test]
+async fn p0_p1_read_compat_null_order_explain_and_union_checks() {
+    let temp = common::TestDirectory::new();
+    let engine = FedEngine::start(configuration(&temp)).await.unwrap();
+    let (client, task) = connect(&engine).await;
+
+    let asc_rows = client
+        .simple_query("WITH v(x) AS (VALUES (2), (NULL), (1)) SELECT x FROM v ORDER BY x ASC")
+        .await
+        .unwrap();
+    let asc_vals: Vec<Option<String>> = asc_rows
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(r.get(0).map(str::to_string)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asc_vals, vec![Some("1".into()), Some("2".into()), None]);
+
+    let desc_rows = client
+        .simple_query("WITH v(x) AS (VALUES (2), (NULL), (1)) SELECT x FROM v ORDER BY x DESC")
+        .await
+        .unwrap();
+    let desc_vals: Vec<Option<String>> = desc_rows
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(r.get(0).map(str::to_string)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(desc_vals, vec![None, Some("2".into()), Some("1".into())]);
+
+    let session_row = client
+        .query_one(
+            "SELECT array_length(current_schemas('true'), 1) AS n, current_setting('timezone', 't') AS tz",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(session_row.columns()[1].name(), "tz");
+    assert!(session_row.get::<_, i32>(0) >= 1);
+    assert_eq!(session_row.get::<_, &str>(1), "UTC");
+
+    let compat_row = client
+        .simple_query(
+            "SELECT 'abc' ~ '^a', 'abc' !~* 'XYZ', json_build_object('k', 1)::text, btrim('xxax', 'x'), substring('abcdef', -1, 3), to_char(DATE '2026-06-15', 'YYYY-MM-DD')",
+        )
+        .await
+        .unwrap();
+    assert!(
+        compat_row.iter().any(|m| matches!(
+            m,
+            SimpleQueryMessage::Row(r)
+                if r.get(0) == Some("t")
+                    && r.get(1) == Some("t")
+                    && r.get(3) == Some("a")
+                    && r.get(4) == Some("a")
+                    && r.get(5) == Some("2026-06-15")
+        )),
+        "{compat_row:?}"
+    );
+
+    let gs_rows = client
+        .simple_query("SELECT generate_series(1, 3)")
+        .await
+        .unwrap();
+    let gs_vals: Vec<Option<&str>> = gs_rows
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(r.get(0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gs_vals, vec![Some("1"), Some("2"), Some("3")]);
+
+    let union_err = client
+        .simple_query("SELECT 1 UNION SELECT 'abc'::text")
+        .await
+        .unwrap_err();
+    assert_eq!(union_err.code().unwrap().code(), "42804");
+
+    let union_bad_literal = client
+        .simple_query("SELECT 1 UNION SELECT 'abc'")
+        .await
+        .unwrap_err();
+    assert_eq!(union_bad_literal.code().unwrap().code(), "22P02");
+
+    let union_ok = client
+        .simple_query("SELECT 1 UNION SELECT '2' ORDER BY 1")
+        .await
+        .unwrap();
+    let union_vals: Vec<Option<&str>> = union_ok
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(r.get(0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(union_vals, vec![Some("1"), Some("2")]);
+
+    let exact_i64 = client
+        .simple_query("SELECT 9223372036854775807::bigint::numeric")
+        .await
+        .unwrap();
+    assert!(
+        exact_i64.iter().any(
+            |m| matches!(m, SimpleQueryMessage::Row(r) if r.get(0) == Some("9223372036854775807"))
+        ),
+        "{exact_i64:?}"
+    );
+
+    for explain_sql in [
+        "EXPLAIN SELECT 1",
+        "EXPLAIN (FORMAT JSON) SELECT 1",
+        "EXPLAIN ANALYZE SELECT 1",
+    ] {
+        let rows = client.simple_query(explain_sql).await.unwrap();
+        let row_count = rows
+            .iter()
+            .filter(|m| matches!(m, SimpleQueryMessage::Row(_)))
+            .count();
+        assert!(row_count >= 1, "expected explain rows for {explain_sql}");
+    }
+
+    let param_err = client.prepare("SELECT $1").await.unwrap_err();
+    assert_eq!(param_err.code().unwrap().code(), "42P18");
+
+    drop(client);
+    task.await.unwrap();
+    engine.shutdown_until_drained().await.unwrap();
+}
+
+#[tokio::test]
+async fn pg_adapter_loaded_compat_semantics() {
+    let temp = common::TestDirectory::new();
+    let mut cfg = configuration(&temp);
+    cfg.duckdb.extension_directory =
+        Some(format!("{}/data/extensions", env!("CARGO_MANIFEST_DIR")));
+    let engine = FedEngine::start(cfg).await.unwrap();
+    let (client, task) = connect(&engine).await;
+
+    let div_rows = client
+        .simple_query("SELECT 1::decimal(10,2) / 3::decimal(10,2)")
+        .await
+        .unwrap();
+    let div_val = div_rows
+        .iter()
+        .find_map(|m| match m {
+            SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        div_val.starts_with("0.3333333333"),
+        "expected pg_div output, got {div_val}"
+    );
+
+    let round_rows = client
+        .simple_query("SELECT round(-2.5::numeric(10,1)), round(2.5::numeric(10,1)), pg_typeof(1::int8), pg_typeof('hi'::varchar(10)), octet_length('你好'::varchar)")
+        .await
+        .unwrap();
+    assert!(
+        round_rows.iter().any(|m| matches!(
+            m,
+            SimpleQueryMessage::Row(r)
+                if r.get(0) == Some("-3")
+                    && r.get(1) == Some("3")
+                    && r.get(2) == Some("bigint")
+                    && r.get(3) == Some("varchar")
+                    && r.get(4) == Some("6")
+        )),
+        "{round_rows:?}"
+    );
+
+    let agg_rows = client
+        .simple_query("WITH v(x) AS (VALUES (1.0::numeric(10,2)), (2.0::numeric(10,2)), (4.0::numeric(10,2))) SELECT sum(x), round(avg(x), 4), round(stddev_samp(x), 4), round(var_samp(x), 4) FROM v")
+        .await
+        .unwrap();
+    assert!(
+        agg_rows.iter().any(|m| matches!(
+            m,
+            SimpleQueryMessage::Row(r)
+                if r.get(0).is_some_and(|s| s.starts_with("7.00"))
+                    && r.get(1).is_some_and(|s| s.starts_with("2.3333"))
+                    && r.get(2).is_some_and(|s| s.starts_with("1.5275"))
+                    && r.get(3).is_some_and(|s| s.starts_with("2.3333"))
+        )),
+        "{agg_rows:?}"
+    );
+
+    drop(client);
+    task.await.unwrap();
+    engine.shutdown_until_drained().await.unwrap();
+}

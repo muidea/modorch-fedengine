@@ -536,8 +536,55 @@ impl QueryHandler {
             verified_index_owner = Some(owners[0].table.clone());
         }
         let generations = registry.generations(analysis.sources.iter().cloned());
-        let (prepare, parameters, wire_types) =
+        let (prepare, parameters, mut wire_types) =
             query_parameters(r, &r.sql, &generations, &Default::default())?;
+        if prepare && analysis.kind == Kind::Query && wire_types.iter().any(Option::is_none) {
+            let mut table_columns = std::collections::BTreeMap::new();
+            if !analysis.objects.is_empty() {
+                let schema_runtime = self.runtime.acquire().map_err(message_error)?;
+                for obj in analysis.objects.iter().take(16) {
+                    let probe_sql = format!("SELECT * FROM {} WHERE false", obj.sql());
+                    let probe_reply = schema_runtime
+                        .port
+                        .submit(
+                            ExecuteRequest {
+                                metadata: None,
+                                principal: r.principal.clone(),
+                                session_id: r.session_id,
+                                sql: probe_sql,
+                                kind: StatementKind::Query,
+                                parameters: vec![],
+                                parameter_types: vec![],
+                                prepare_only: true,
+                                generations: generations.clone(),
+                                deadline: r.deadline,
+                                cancel: r.cancel.clone(),
+                                ddl_source: None,
+                                command: "SELECT".into(),
+                                returning: None,
+                                guarded_mutation: None,
+                                guarded_ddl: None,
+                                session_timezone: session_tz.duckdb_zone.clone(),
+                            },
+                            Box::new(()),
+                        )
+                        .await;
+                    if let Ok(RuntimeReply::Prepared(desc)) = probe_reply {
+                        let cols = desc
+                            .columns
+                            .into_iter()
+                            .map(|c| (c.name.to_ascii_lowercase(), c.data_type))
+                            .collect::<std::collections::BTreeMap<_, _>>();
+                        table_columns.insert(obj.sql(), cols);
+                    }
+                }
+            }
+            wire_types = modorch_fedengine_ddl::infer_parameter_types(
+                &analysis.sql,
+                &wire_types,
+                &table_columns,
+            )?;
+        }
         let wire_types = wire_types
             .into_iter()
             .map(|t| {

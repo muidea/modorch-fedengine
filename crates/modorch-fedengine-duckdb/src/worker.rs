@@ -112,7 +112,20 @@ pub(super) fn run(
         );
     }
     let overrides = r.metadata.as_ref().map(|m| m.columns.as_slice());
-    let sql = modorch_fedengine_pg_compat::execution_sql(&r.sql)?;
+    let pg_adapter_loaded: bool = conn
+        .query_row(
+            "SELECT count(*) > 0 FROM duckdb_functions() WHERE function_name = 'pg_div'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    let typed_sql = if r.kind == StatementKind::Query && r.metadata.is_none() {
+        crate::pg_typing::prepare_query_sql(conn, &r.sql, pg_adapter_loaded)?
+    } else {
+        r.sql.clone()
+    };
+    let sql =
+        modorch_fedengine_pg_compat::execution_sql_with_pg_adapter(&typed_sql, pg_adapter_loaded)?;
     let mut stmt = conn.prepare(&sql).map_err(engine_error)?;
     if r.cancel.is_cancelled() {
         return Err(EngineError::new(

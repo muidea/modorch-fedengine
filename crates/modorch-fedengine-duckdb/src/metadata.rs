@@ -11,6 +11,26 @@ pub(super) fn describe(
     count: usize,
     overrides: Option<&[Option<ColumnMeta>]>,
 ) -> Result<Vec<ColumnMeta>> {
+    if let Ok(mut parsed) =
+        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::DuckDbDialect {}, sql)
+        && parsed.len() == 1
+        && let sqlparser::ast::Statement::Explain { statement, .. } = parsed.remove(0)
+        && matches!(statement.as_ref(), sqlparser::ast::Statement::Query(_))
+    {
+        let inner_sql = statement.to_string();
+        let mut inner_stmt = conn
+            .prepare(&format!("DESCRIBE {inner_sql}"))
+            .map_err(engine_error)?;
+        let nulls = vec![Value::Null; count];
+        let mut rows = inner_stmt
+            .query(params_from_iter(nulls.iter()))
+            .map_err(engine_error)?;
+        while rows.next().map_err(engine_error)?.is_some() {}
+        return Ok(vec![
+            ColumnMeta::new("explain_key", modorch_fedengine_contract::PgType::Text),
+            ColumnMeta::new("explain_value", modorch_fedengine_contract::PgType::Text),
+        ]);
+    }
     let mut statement = conn
         .prepare(&format!("DESCRIBE {sql}"))
         .map_err(engine_error)?;

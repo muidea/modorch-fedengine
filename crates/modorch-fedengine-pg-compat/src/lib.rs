@@ -12,7 +12,7 @@ mod result_types;
 pub mod timezone;
 use bytes::{BufMut, BytesMut};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-pub use execution::{EXECUTION_SETTINGS, execution_sql};
+pub use execution::{EXECUTION_SETTINGS, execution_sql, execution_sql_with_pg_adapter};
 use modorch_fedengine_contract::*;
 use modorch_fedengine_core::*;
 use pgwire::{

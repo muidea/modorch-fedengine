@@ -511,7 +511,29 @@ impl VisitorMut for Binder<'_> {
             if let Ok(parts) = Analyzer::parts(&f.name)
                 && parts.len() == 2
                 && parts[0] == "pg_catalog"
-                && matches!(parts[1].as_str(), "timezone" | "date_trunc")
+                && matches!(
+                    parts[1].as_str(),
+                    "timezone"
+                        | "date_trunc"
+                        | "btrim"
+                        | "to_char"
+                        | "json_build_object"
+                        | "octet_length"
+                        | "pg_typeof"
+                        | "strpos"
+                        | "stddev"
+                        | "stddev_samp"
+                        | "stddev_pop"
+                        | "variance"
+                        | "var_samp"
+                        | "var_pop"
+                        | "generate_series"
+                        | "round"
+                        | "sum"
+                        | "avg"
+                        | "substring"
+                        | "substr"
+                )
             {
                 f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(&parts[1]))]);
             }
@@ -532,9 +554,12 @@ impl VisitorMut for Binder<'_> {
                 "upper",
                 "length",
                 "char_length",
+                "octet_length",
                 "substring",
                 "substr",
+                "strpos",
                 "trim",
+                "btrim",
                 "ltrim",
                 "rtrim",
                 "concat",
@@ -546,6 +571,7 @@ impl VisitorMut for Binder<'_> {
                 "date_trunc",
                 "date_part",
                 "extract",
+                "to_char",
                 "now",
                 "current_timestamp",
                 "current_date",
@@ -561,13 +587,20 @@ impl VisitorMut for Binder<'_> {
                 "bool_and",
                 "bool_or",
                 "stddev",
+                "stddev_samp",
+                "stddev_pop",
                 "variance",
+                "var_samp",
+                "var_pop",
                 "sqrt",
                 "power",
                 "mod",
                 "replace",
                 "regexp_matches",
                 "regexp_replace",
+                "json_build_object",
+                "pg_typeof",
+                "generate_series",
                 "version",
                 "current_database",
                 "current_schema",
@@ -724,6 +757,17 @@ fn unqualify_pg_catalog_json(ty: &mut DataType) {
                 }) =>
         {
             *ty = DataType::Time(None, TimezoneInfo::WithTimeZone);
+        }
+        DataType::Custom(name, modifiers)
+            if modifiers.is_empty()
+                && Analyzer::parts(name).is_ok_and(|parts| {
+                    parts.len() == 2 && parts[0] == "pg_catalog" && parts[1] == "interval"
+                }) =>
+        {
+            *ty = DataType::Interval {
+                fields: None,
+                precision: None,
+            };
         }
         DataType::Array(ArrayElemTypeDef::AngleBracket(inner))
         | DataType::Array(ArrayElemTypeDef::SquareBracket(inner, _)) => {

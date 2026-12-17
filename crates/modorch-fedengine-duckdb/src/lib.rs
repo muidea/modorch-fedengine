@@ -16,6 +16,7 @@ mod init;
 mod instance;
 mod memory;
 mod metadata;
+mod pg_typing;
 mod projection;
 mod relational;
 mod runtime;

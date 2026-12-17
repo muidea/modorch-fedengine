@@ -84,6 +84,8 @@ pub(super) fn normalized_mutation_source_state(
             "1048" => return "23502",
             "1265" => return "22P02",
             "1406" => return "22001",
+            "1242" => return "21000",
+            "1052" => return "42702",
             _ => {}
         }
     }

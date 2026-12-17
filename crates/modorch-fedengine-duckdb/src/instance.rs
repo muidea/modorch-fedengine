@@ -98,6 +98,14 @@ impl Initiator for InstanceInitiator {
     }
 }
 pub(super) fn initialize_local(config: &Config) -> FrameworkResult<Connection> {
+    initialize_local_inner(config, true)
+}
+
+pub(super) fn initialize_local_isolated(config: &Config) -> FrameworkResult<Connection> {
+    initialize_local_inner(config, false)
+}
+
+fn initialize_local_inner(config: &Config, load_pg_adapter: bool) -> FrameworkResult<Connection> {
     let d = &config.duckdb;
     if d.database_path != ":memory:"
         && let Some(parent) = std::path::Path::new(&d.database_path)
@@ -142,7 +150,7 @@ pub(super) fn initialize_local(config: &Config) -> FrameworkResult<Connection> {
         return Err(fw(EngineError::config("DuckDB core must be v2.0.0")));
     }
     conn.execute_batch(&format!(
-        "SET threads={}; SET memory_limit={}; SET temp_directory={}; SET TimeZone='UTC'",
+        "SET threads={}; SET memory_limit={}; SET temp_directory={}; SET TimeZone='UTC'; SET default_null_order='NULLS_LAST_ON_ASC_FIRST_ON_DESC'",
         d.threads,
         quote_literal(&d.memory_limit),
         quote_literal(&d.temp_directory)
@@ -160,6 +168,16 @@ pub(super) fn initialize_local(config: &Config) -> FrameworkResult<Connection> {
     crate::functions::register(&conn)
         .map_err(engine_error)
         .map_err(fw)?;
+    if load_pg_adapter
+        && !modorch_fedengine_core::plugins::extension_directories(&config.duckdb).is_empty()
+        && crate::extensions::provisioned_in_config(&config.duckdb, "pg_adapter").map_err(fw)?
+    {
+        let path =
+            crate::extensions::verify_extension_path(&config.duckdb, "pg_adapter").map_err(fw)?;
+        conn.execute_batch(&format!("LOAD {}", quote_literal(&path.to_string_lossy())))
+            .map_err(engine_error)
+            .map_err(fw)?;
+    }
     Ok(conn)
 }
 
@@ -197,7 +215,14 @@ mod tests {
 
         let conn = initialize_local(&config).unwrap();
         let ext_dir = config.duckdb.extension_directory.as_deref().unwrap();
-        for logical in ["postgres", "mysql", "oracle", "sqlserver", "odbc_catalog"] {
+        for logical in [
+            "postgres",
+            "mysql",
+            "pg_adapter",
+            "oracle",
+            "sqlserver",
+            "odbc_catalog",
+        ] {
             crate::extensions::verify_extension(ext_dir, logical).unwrap();
         }
         for logical in ["postgres", "mysql"] {
@@ -249,6 +274,15 @@ mod tests {
             "mysql_guarded_insert_returning",
             "mysql_ddl_capabilities",
             "mysql_guarded_ddl",
+            "pg_div",
+            "pg_round",
+            "pg_compat_typeof",
+            "pg_sum",
+            "pg_avg",
+            "pg_stddev_samp",
+            "pg_stddev_pop",
+            "pg_var_samp",
+            "pg_var_pop",
         ];
         if odbc_loaded.contains(&"oracle") {
             expected.extend([
@@ -300,6 +334,13 @@ mod tests {
                 .unwrap();
             assert!(count >= 1, "missing de-versioned function {required}");
         }
+        let octet_len: i64 = conn
+            .query_row("SELECT octet_length('中文')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            octet_len, 6,
+            "pg_adapter octet_length(VARCHAR) should return UTF-8 byte length"
+        );
     }
 
     #[test]

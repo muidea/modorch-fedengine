@@ -2022,3 +2022,113 @@ fn absorbs_char_identity_desc_index_extended_check_fk_actions_and_decimal_defaul
         "0A000"
     );
 }
+
+#[test]
+fn explain_select_only_accepts_queries_and_rejects_dml_ddl_describe() {
+    let a = analyzer();
+    for sql in [
+        "EXPLAIN SELECT * FROM pg_crm.public.t",
+        "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM pg_crm.public.t",
+        "EXPLAIN ANALYZE SELECT i FROM pg_crm.public.t WHERE i > 1",
+    ] {
+        let out = a.analyze(sql).expect(sql);
+        assert_eq!(out.kind, Kind::Query, "{sql}");
+        assert_eq!(out.command, "EXPLAIN", "{sql}");
+        assert!(!out.sql.is_empty(), "{sql}");
+    }
+    for bad in [
+        "EXPLAIN INSERT INTO pg_crm.public.t VALUES (1)",
+        "EXPLAIN UPDATE pg_crm.public.t SET i = 2",
+        "EXPLAIN DELETE FROM pg_crm.public.t",
+        "EXPLAIN CREATE TABLE pg_crm.public.x (i INT)",
+        "DESCRIBE pg_crm.public.t",
+        "DESC pg_crm.public.t",
+        "EXPLAIN (COSTS) SELECT 1",
+    ] {
+        assert!(a.analyze(bad).is_err(), "must reject {bad}");
+    }
+}
+
+#[test]
+fn context_sensitive_parameter_inference_resolves_tables_ctes_and_rejects_conflicts() {
+    use std::collections::BTreeMap;
+
+    let mut users = BTreeMap::new();
+    users.insert("id".into(), PgType::Int4);
+    users.insert("amount".into(), PgType::Numeric);
+    users.insert("name".into(), PgType::Text);
+    users.insert("active".into(), PgType::Bool);
+    users.insert("created_at".into(), PgType::Timestamp);
+
+    let mut tables = BTreeMap::new();
+    tables.insert(r#""pg_crm"."public"."users""#.into(), users);
+
+    let sql = r#"
+        WITH recent AS (SELECT u.id, u.amount FROM "pg_crm"."public"."users" u WHERE u.active IS TRUE)
+        SELECT r.id, COALESCE(r.amount, $1)
+        FROM recent r
+        JOIN "pg_crm"."public"."users" u2 ON u2.id = r.id
+        WHERE r.id = $2
+          AND u2.name LIKE $3
+          AND r.id BETWEEN $4 AND $5
+          AND r.id IN ($6, 10)
+          AND u2.active = ANY(ARRAY[$7])
+        LIMIT $8 OFFSET $9
+    "#;
+    let existing = vec![None; 9];
+    let out = infer_parameter_types(sql, &existing, &tables).unwrap();
+    assert_eq!(
+        out,
+        vec![
+            Some(PgType::Numeric),
+            Some(PgType::Int4),
+            Some(PgType::Text),
+            Some(PgType::Int4),
+            Some(PgType::Int4),
+            Some(PgType::Int4),
+            Some(PgType::Bool),
+            Some(PgType::Int8),
+            Some(PgType::Int8),
+        ]
+    );
+
+    let conflict_sql = r#"SELECT id FROM "pg_crm"."public"."users" WHERE id = $1 AND name = $1"#;
+    let err = infer_parameter_types(conflict_sql, &[None], &tables).unwrap_err();
+    assert_eq!(err.sqlstate, "42P18");
+
+    let indeterminate_sql = "SELECT $1";
+    let unknown = infer_parameter_types(indeterminate_sql, &[None], &tables).unwrap();
+    assert_eq!(unknown, vec![None]);
+}
+
+#[test]
+fn mysql_family_pushdown_keeps_casts_arithmetic_regex_order_window_local() {
+    let a = analyzer();
+    let cfg = configuration();
+    for local_sql in [
+        "SELECT CAST(i AS BIGINT) FROM mysql_erp.erp.t",
+        "SELECT i + 1 FROM mysql_erp.erp.t",
+        "SELECT i FROM mysql_erp.erp.t ORDER BY i NULLS FIRST",
+        "SELECT name FROM mysql_erp.erp.t WHERE name ~ '^a'",
+        "SELECT name FROM mysql_erp.erp.t WHERE name ILIKE 'a%'",
+        "SELECT i, row_number() OVER () FROM mysql_erp.erp.t",
+        "SELECT i FROM mysql_erp.erp.t WHERE i IN (SELECT j FROM mysql_erp.erp.u)",
+    ] {
+        let analyzed = a.analyze(local_sql).unwrap();
+        let rewritten =
+            rewrite_pushdown(&analyzed.sql, &analyzed.sources, &cfg.datasources).unwrap();
+        assert!(
+            !rewritten.contains("mysql_query"),
+            "expected local fallback for {local_sql}, got {rewritten}"
+        );
+    }
+
+    let pushable_sql =
+        "SELECT i FROM mysql_erp.erp.t WHERE i = 1 AND EXISTS (SELECT 1 FROM mysql_erp.erp.u)";
+    let analyzed = a.analyze(pushable_sql).unwrap();
+    let rewritten = rewrite_pushdown(&analyzed.sql, &analyzed.sources, &cfg.datasources).unwrap();
+    assert!(
+        rewritten.contains("mysql_query"),
+        "expected pushdown for {pushable_sql}, got {rewritten}"
+    );
+}

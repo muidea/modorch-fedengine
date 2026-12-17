@@ -116,6 +116,14 @@ fn string_literal(e: &Expr) -> Option<&str> {
     }
 }
 
+fn is_null_literal_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => is_null_literal_expr(inner),
+        Expr::Value(v) => matches!(v.value, Value::Null),
+        _ => false,
+    }
+}
+
 fn int_literal(e: &Expr) -> Option<i64> {
     match e {
         Expr::Value(v) => match &v.value {
@@ -184,6 +192,16 @@ fn translate_pg_datetime_format_to_strftime(pg_fmt: &str) -> Option<String> {
             i += 1;
             let mut closed = false;
             while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let ch = pg_fmt[i + 1..].chars().next()?;
+                    if ch == '%' {
+                        out.push_str("%%");
+                    } else {
+                        out.push(ch);
+                    }
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
                 if bytes[i] == b'"' {
                     if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
                         out.push('"');
@@ -258,39 +276,118 @@ fn translate_pg_datetime_format_to_strftime(pg_fmt: &str) -> Option<String> {
     matched_token.then_some(out)
 }
 
+fn is_demonstrably_numeric_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) => is_demonstrably_numeric_expr(inner),
+        Expr::Value(v) => matches!(v.value, Value::Number(_, _)),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus | UnaryOperator::Minus,
+            expr,
+        } => is_demonstrably_numeric_expr(expr),
+        Expr::Cast { data_type, .. } => {
+            let lower = data_type.to_string().to_ascii_lowercase();
+            let base = lower.split('(').next().unwrap_or(&lower).trim();
+            let base = base.strip_prefix("pg_catalog.").unwrap_or(base);
+            matches!(
+                base,
+                "tinyint"
+                    | "int1"
+                    | "utinyint"
+                    | "smallint"
+                    | "int2"
+                    | "usmallint"
+                    | "integer"
+                    | "int"
+                    | "int4"
+                    | "uinteger"
+                    | "bigint"
+                    | "int8"
+                    | "ubigint"
+                    | "hugeint"
+                    | "numeric"
+                    | "decimal"
+                    | "dec"
+            )
+        }
+        Expr::BinaryOp {
+            left,
+            op:
+                BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo,
+            right,
+        } => is_demonstrably_numeric_expr(left) && is_demonstrably_numeric_expr(right),
+        Expr::Function(f) => matches!(
+            unqualified_lower(&f.name).as_deref(),
+            Some(
+                "length"
+                    | "char_length"
+                    | "character_length"
+                    | "octet_length"
+                    | "bit_length"
+                    | "strpos"
+                    | "abs"
+                    | "ceil"
+                    | "ceiling"
+                    | "floor"
+            )
+        ),
+        _ => false,
+    }
+}
+
 fn pg_substring_clamp_args(
     fn_name: &str,
     start: &mut Expr,
     len_opt: Option<&mut Expr>,
-) -> Result<bool> {
-    if fn_name == "substring"
-        && (is_string_typed_expr(start)
-            || len_opt.as_ref().is_some_and(|l| is_string_typed_expr(l)))
-    {
-        return Ok(false);
+) -> Result<Option<String>> {
+    if fn_name == "substring" {
+        if is_string_typed_expr(start) || len_opt.as_ref().is_some_and(|l| is_string_typed_expr(l))
+        {
+            return Ok(None);
+        }
+        if len_opt.is_none() && !is_demonstrably_numeric_expr(start) {
+            return Ok(None);
+        }
     }
     let start_const = int_literal(start);
     match len_opt {
         None => {
             if let Some(sv) = start_const {
                 if sv >= 1 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 *start = parse_single_expr("1")?;
-                return Ok(true);
+                return Ok(None);
             }
             let s_sql = start.to_string();
             *start = parse_single_expr(&format!(
-                "CASE WHEN ({s_sql}) < 1 THEN 1 ELSE ({s_sql}) END"
+                "CASE WHEN CAST(({s_sql}) AS BIGINT) < 1 THEN 1::BIGINT ELSE CAST(({s_sql}) AS BIGINT) END"
             ))?;
-            Ok(true)
+            Ok(None)
         }
         Some(len_expr) => {
             let len_const = int_literal(len_expr);
+            let neg_guard = if fn_name == "substring" {
+                match len_const {
+                    Some(lv) if lv < 0 => {
+                        return Err(EngineError::new(
+                            "22011",
+                            "negative substring length not allowed",
+                        ));
+                    }
+                    Some(_) => None,
+                    None => Some(len_expr.to_string()),
+                }
+            } else {
+                None
+            };
             if let Some(sv) = start_const
                 && sv >= 1
             {
-                return Ok(false);
+                return Ok(neg_guard);
             }
             if let (Some(sv), Some(lv)) = (start_const, len_const)
                 && lv >= 0
@@ -302,7 +399,7 @@ fn pg_substring_clamp_args(
                 };
                 *start = parse_single_expr("1")?;
                 *len_expr = parse_single_expr(&adj.to_string())?;
-                return Ok(true);
+                return Ok(None);
             }
             let s_sql = start.to_string();
             let l_sql = len_expr.to_string();
@@ -310,23 +407,31 @@ fn pg_substring_clamp_args(
                 parse_single_expr("1")?
             } else {
                 parse_single_expr(&format!(
-                    "CASE WHEN ({s_sql}) < 1 THEN 1 ELSE ({s_sql}) END"
+                    "CASE WHEN CAST(({s_sql}) AS BIGINT) < 1 THEN 1::BIGINT ELSE CAST(({s_sql}) AS BIGINT) END"
                 ))?
             };
             let new_len = if start_const.is_some() {
                 parse_single_expr(&format!(
-                    "CASE WHEN ({s_sql}) + ({l_sql}) - 1 < 0 THEN 0 ELSE ({s_sql}) + ({l_sql}) - 1 END"
+                    "CASE WHEN CAST(({s_sql}) AS BIGINT) + CAST(({l_sql}) AS BIGINT) - 1 < 0 THEN 0::BIGINT ELSE CAST(({s_sql}) AS BIGINT) + CAST(({l_sql}) AS BIGINT) - 1 END"
                 ))?
             } else {
                 parse_single_expr(&format!(
-                    "CASE WHEN ({s_sql}) < 1 THEN CASE WHEN ({s_sql}) + ({l_sql}) - 1 < 0 THEN 0 ELSE ({s_sql}) + ({l_sql}) - 1 END ELSE ({l_sql}) END"
+                    "CASE WHEN CAST(({s_sql}) AS BIGINT) < 1 THEN CASE WHEN CAST(({s_sql}) AS BIGINT) + CAST(({l_sql}) AS BIGINT) - 1 < 0 THEN 0::BIGINT ELSE CAST(({s_sql}) AS BIGINT) + CAST(({l_sql}) AS BIGINT) - 1 END ELSE CAST(({l_sql}) AS BIGINT) END"
                 ))?
             };
             *start = new_start;
             *len_expr = new_len;
-            Ok(true)
+            Ok(neg_guard)
         }
     }
+}
+
+fn wrap_negative_substring_guard(expr: &mut Expr, raw_len_sql: &str) -> Result<()> {
+    let inner_sql = expr.to_string();
+    *expr = parse_single_expr(&format!(
+        "CASE WHEN CAST(({raw_len_sql}) AS BIGINT) < 0 THEN error('__fed_neg_substr_len__') ELSE ({inner_sql}) END"
+    ))?;
+    Ok(())
 }
 
 fn rewrite_target_list_srf(expr: &mut Expr) -> bool {
@@ -413,92 +518,158 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
         pg_adapter_loaded: bool,
     }
     impl Arithmetic {
-        fn projection_alias_for_expr(expr: &Expr, pg_adapter_loaded: bool) -> Option<&'static str> {
+        fn has_rewritten_descendant(expr: &Expr, pg_adapter_loaded: bool) -> bool {
+            visit_expressions(expr, |e| {
+                let matches = match e {
+                    Expr::BinaryOp {
+                        op:
+                            BinaryOperator::Divide
+                            | BinaryOperator::PGRegexMatch
+                            | BinaryOperator::PGRegexIMatch
+                            | BinaryOperator::PGRegexNotMatch
+                            | BinaryOperator::PGRegexNotIMatch,
+                        ..
+                    } => true,
+                    Expr::Substring { .. } => true,
+                    Expr::Function(f) => {
+                        matches!(
+                            unqualified_lower(&f.name).as_deref(),
+                            Some(
+                                "decode"
+                                    | "json_build_object"
+                                    | "btrim"
+                                    | "to_char"
+                                    | "pg_typeof"
+                                    | "substring"
+                                    | "substr"
+                                    | "unnest"
+                            )
+                        ) || (pg_adapter_loaded
+                            && matches!(
+                                unqualified_lower(&f.name).as_deref(),
+                                Some(
+                                    "round"
+                                        | "sum"
+                                        | "avg"
+                                        | "stddev"
+                                        | "stddev_samp"
+                                        | "stddev_pop"
+                                        | "variance"
+                                        | "var_samp"
+                                        | "var_pop"
+                                )
+                            ))
+                    }
+                    _ => false,
+                };
+                if matches {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break()
+        }
+
+        fn projection_alias_for_expr(
+            expr: &Expr,
+            pg_adapter_loaded: bool,
+            srf_changed: bool,
+        ) -> Option<String> {
             match expr {
-                Expr::Function(f) => match unqualified_lower(&f.name).as_deref()? {
-                    "decode" => Some("decode"),
-                    "json_build_object" => Some("json_build_object"),
-                    "btrim" => Some("btrim"),
-                    "to_char" => Some("to_char"),
-                    "pg_typeof" if single_expr_arg(f).is_some() && !has_aggregate_clauses(f) => {
-                        Some("pg_typeof")
-                    }
-                    "round"
-                        if pg_adapter_loaded
-                            && single_expr_arg(f).is_some()
-                            && !has_aggregate_clauses(f) =>
-                    {
-                        Some("round")
-                    }
-                    "sum" if pg_adapter_loaded && single_expr_arg(f).is_some() => Some("sum"),
-                    "avg" if pg_adapter_loaded && single_expr_arg(f).is_some() => Some("avg"),
-                    "stddev" if pg_adapter_loaded && single_expr_arg(f).is_some() => Some("stddev"),
-                    "stddev_samp" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
-                        Some("stddev_samp")
-                    }
-                    "stddev_pop" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
-                        Some("stddev_pop")
-                    }
-                    "variance" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
-                        Some("variance")
-                    }
-                    "var_samp" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
-                        Some("var_samp")
-                    }
-                    "var_pop" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
-                        Some("var_pop")
-                    }
-                    "substring" => Some("substring"),
-                    "substr" => Some("substr"),
-                    _ => None,
-                },
-                Expr::Substring { shorthand, .. } => {
-                    Some(if *shorthand { "substr" } else { "substring" })
-                }
-                Expr::BinaryOp { .. } | Expr::Nested(_) | Expr::Cast { .. } => {
-                    let needs_col_alias = visit_expressions(expr, |e| {
-                        if matches!(
-                            e,
-                            Expr::BinaryOp {
-                                op: BinaryOperator::Divide
-                                    | BinaryOperator::PGRegexMatch
-                                    | BinaryOperator::PGRegexIMatch
-                                    | BinaryOperator::PGRegexNotMatch
-                                    | BinaryOperator::PGRegexNotIMatch,
-                                ..
-                            }
-                        ) {
-                            ControlFlow::Break(())
-                        } else {
-                            ControlFlow::Continue(())
+                Expr::Function(f) => {
+                    let lname = unqualified_lower(&f.name)?;
+                    match lname.as_str() {
+                        "decode" => Some("decode".into()),
+                        "json_build_object" => Some("json_build_object".into()),
+                        "btrim" => Some("btrim".into()),
+                        "to_char" => Some("to_char".into()),
+                        "pg_typeof"
+                            if single_expr_arg(f).is_some() && !has_aggregate_clauses(f) =>
+                        {
+                            Some("pg_typeof".into())
                         }
-                    });
-                    needs_col_alias.is_break().then_some("?column?")
+                        "round"
+                            if pg_adapter_loaded
+                                && single_expr_arg(f).is_some()
+                                && !has_aggregate_clauses(f) =>
+                        {
+                            Some("round".into())
+                        }
+                        "sum" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                            Some("sum".into())
+                        }
+                        "avg" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                            Some("avg".into())
+                        }
+                        "stddev" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                            Some("stddev".into())
+                        }
+                        "stddev_samp" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                            Some("stddev_samp".into())
+                        }
+                        "stddev_pop" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                            Some("stddev_pop".into())
+                        }
+                        "variance" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                            Some("variance".into())
+                        }
+                        "var_samp" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                            Some("var_samp".into())
+                        }
+                        "var_pop" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                            Some("var_pop".into())
+                        }
+                        "substring" => Some("substring".into()),
+                        "substr" => Some("substr".into()),
+                        "unnest" if srf_changed => Some("generate_series".into()),
+                        _ if srf_changed
+                            || Self::has_rewritten_descendant(expr, pg_adapter_loaded) =>
+                        {
+                            Some(lname)
+                        }
+                        _ => None,
+                    }
                 }
+                Expr::Substring { shorthand, .. } => {
+                    Some(if *shorthand { "substr" } else { "substring" }.into())
+                }
+                Expr::BinaryOp { .. }
+                | Expr::UnaryOp { .. }
+                | Expr::Case { .. }
+                | Expr::Nested(_)
+                | Expr::Cast { .. } => (srf_changed
+                    || Self::has_rewritten_descendant(expr, pg_adapter_loaded))
+                .then(|| "?column?".into()),
                 _ => None,
             }
         }
     }
     impl VisitorMut for Arithmetic {
         type Break = EngineError;
+        fn pre_visit_table_factor(&mut self, tf: &mut TableFactor) -> ControlFlow<Self::Break> {
+            if let TableFactor::Table { name, .. } = tf
+                && unqualified_lower(name).as_deref() == Some("generate_series")
+                && name.0.len() == 2
+            {
+                name.0 = vec![ObjectNamePart::Identifier(Ident::new("generate_series"))];
+            }
+            ControlFlow::Continue(())
+        }
         fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
             for item in &mut select.projection {
                 match item {
                     SelectItem::UnnamedExpr(expr) => {
                         let srf_changed = rewrite_target_list_srf(expr);
-                        let alias_name = if srf_changed && let Expr::Function(f) = expr {
-                            if unqualified_lower(&f.name).as_deref() == Some("unnest") {
-                                Some("generate_series")
-                            } else {
-                                Self::projection_alias_for_expr(expr, self.pg_adapter_loaded)
-                            }
-                        } else {
-                            Self::projection_alias_for_expr(expr, self.pg_adapter_loaded)
-                        };
+                        let alias_name = Self::projection_alias_for_expr(
+                            expr,
+                            self.pg_adapter_loaded,
+                            srf_changed,
+                        );
                         if let Some(name) = alias_name {
                             *item = SelectItem::ExprWithAlias {
                                 expr: expr.clone(),
-                                alias: Ident::with_quote('"', name),
+                                alias: Ident::with_quote('"', &name),
                             };
                         }
                     }
@@ -522,6 +693,8 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                 };
             }
             if let Expr::Interval(iv) = expr
+                && iv.leading_precision.is_none()
+                && iv.fractional_seconds_precision.is_none()
                 && let Some(field) = &iv.leading_field
                 && iv.last_field.is_none()
                 && let Expr::Value(v) = iv.value.as_mut()
@@ -536,15 +709,20 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                 substring_from: Some(start),
                 substring_for,
                 shorthand,
-                special: true,
                 ..
             } = expr
             {
                 let fn_name = if *shorthand { "substr" } else { "substring" };
-                if let Err(e) =
-                    pg_substring_clamp_args(fn_name, start.as_mut(), substring_for.as_deref_mut())
+                match pg_substring_clamp_args(fn_name, start.as_mut(), substring_for.as_deref_mut())
                 {
-                    return ControlFlow::Break(e);
+                    Ok(Some(raw_len_sql)) => {
+                        if let Err(e) = wrap_negative_substring_guard(expr, &raw_len_sql) {
+                            return ControlFlow::Break(e);
+                        }
+                        return ControlFlow::Continue(());
+                    }
+                    Ok(None) => {}
+                    Err(e) => return ControlFlow::Break(e),
                 }
             }
             if let Expr::Function(f) = expr
@@ -583,6 +761,15 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                                 "PostgreSQL to_char requires two arguments and a constant date/time format",
                             ));
                         };
+                        if is_null_literal_expr(fmt_expr) {
+                            match parse_single_expr("NULL::VARCHAR") {
+                                Ok(null_expr) => {
+                                    *expr = null_expr;
+                                    return ControlFlow::Continue(());
+                                }
+                                Err(e) => return ControlFlow::Break(e),
+                            }
+                        }
                         let Some(fmt_lit) = string_literal(fmt_expr) else {
                             return ControlFlow::Break(EngineError::unsupported(
                                 "PostgreSQL to_char requires a constant date/time format string",
@@ -605,6 +792,7 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                         ];
                     }
                     "substring" | "substr" if !has_aggregate_clauses(f) => {
+                        let mut neg_guard: Option<String> = None;
                         if let Some(args) = positional_args_mut(f)
                             && (args.len() == 2 || args.len() == 3)
                         {
@@ -628,11 +816,17 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                                         None
                                     }
                                 });
-                                if let Err(e) = pg_substring_clamp_args(&name, start_expr, len_opt)
-                                {
-                                    return ControlFlow::Break(e);
+                                match pg_substring_clamp_args(&name, start_expr, len_opt) {
+                                    Ok(guard) => neg_guard = guard,
+                                    Err(e) => return ControlFlow::Break(e),
                                 }
                             }
+                        }
+                        if let Some(raw_len_sql) = neg_guard {
+                            if let Err(e) = wrap_negative_substring_guard(expr, &raw_len_sql) {
+                                return ControlFlow::Break(e);
+                            }
+                            return ControlFlow::Continue(());
                         }
                     }
                     "round"
@@ -651,7 +845,7 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                         } else if let Some(arg) = single_expr_arg(f) {
                             let arg_sql = arg.to_string();
                             let fallback = match parse_single_expr(&format!(
-                                "CASE WHEN typeof({arg_sql}) LIKE 'DECIMAL%' OR typeof({arg_sql}) IN ('HUGEINT','UHUGEINT') THEN 'numeric' ELSE lower(typeof({arg_sql})) END"
+                                "CASE WHEN typeof({arg_sql}) LIKE 'DECIMAL%' OR typeof({arg_sql}) IN ('HUGEINT','UHUGEINT','UBIGINT') THEN 'numeric' WHEN typeof({arg_sql}) = 'VARCHAR' THEN 'text' WHEN typeof({arg_sql}) = 'INTEGER' THEN 'integer' WHEN typeof({arg_sql}) = 'BIGINT' THEN 'bigint' WHEN typeof({arg_sql}) IN ('SMALLINT','TINYINT') THEN 'smallint' WHEN typeof({arg_sql}) = 'DOUBLE' THEN 'double precision' WHEN typeof({arg_sql}) = 'FLOAT' THEN 'real' WHEN typeof({arg_sql}) = 'BOOLEAN' THEN 'boolean' WHEN typeof({arg_sql}) = 'BLOB' THEN 'bytea' ELSE lower(typeof({arg_sql})) END"
                             )) {
                                 Ok(e) => e,
                                 Err(e) => return ControlFlow::Break(e),
@@ -737,7 +931,7 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                             format!("regexp_matches({l_sql}, {r_sql})")
                         };
                         let full_sql = if negated {
-                            format!("NOT ({call_sql})")
+                            format!("(NOT ({call_sql}))")
                         } else {
                             call_sql
                         };
@@ -757,4 +951,26 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
         return Err(error);
     }
     Ok(statements.remove(0).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn substring_does_not_clamp_untyped_column_pattern_or_text_start() {
+        let sql =
+            execution_sql("SELECT substring(col, pattern_col), substring(col, '^[0-9]+')").unwrap();
+        assert!(
+            !sql.contains("CASE WHEN") && !sql.contains("BIGINT"),
+            "unexpected numeric clamping on pattern substring: {sql}"
+        );
+        let numeric =
+            execution_sql("SELECT substring(col, 0), substring(col, length(col) - 1)").unwrap();
+        assert!(
+            numeric.to_ascii_lowercase().contains("substring(col, 1)")
+                && numeric.contains("CASE WHEN"),
+            "{numeric}"
+        );
+    }
 }

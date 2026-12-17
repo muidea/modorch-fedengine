@@ -546,21 +546,53 @@ fn scoped_relation_statistics(scope: &MetadataScope) -> String {
         }
     )
 }
-fn parse_pg_bool_literal(e: &Expr) -> Result<Option<bool>> {
+enum BoolArg {
+    Literal(bool),
+    Null,
+    Dynamic(String),
+}
+
+fn parse_pg_bool_arg(e: &Expr) -> Result<BoolArg> {
     match e {
+        Expr::Nested(inner) => parse_pg_bool_arg(inner),
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            let dt = data_type
+                .to_string()
+                .to_ascii_lowercase()
+                .strip_prefix("pg_catalog.")
+                .unwrap_or(&data_type.to_string().to_ascii_lowercase())
+                .trim()
+                .to_string();
+            if matches!(dt.as_str(), "bool" | "boolean") {
+                parse_pg_bool_arg(expr)
+            } else {
+                Err(EngineError::new(
+                    "42883",
+                    format!("argument must be type boolean, not type {dt}"),
+                ))
+            }
+        }
         Expr::Value(v) => match &v.value {
-            Value::Boolean(b) => Ok(Some(*b)),
+            Value::Null => Ok(BoolArg::Null),
+            Value::Boolean(b) => Ok(BoolArg::Literal(*b)),
             Value::SingleQuotedString(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" | "t" | "yes" | "y" | "on" | "1" => Ok(Some(true)),
-                "false" | "f" | "no" | "n" | "off" | "0" => Ok(Some(false)),
+                "true" | "t" | "yes" | "y" | "on" | "1" => Ok(BoolArg::Literal(true)),
+                "false" | "f" | "no" | "n" | "off" | "0" => Ok(BoolArg::Literal(false)),
                 _ => Err(EngineError::new(
                     "22P02",
                     format!("invalid input syntax for type boolean: {s:?}"),
                 )),
             },
-            _ => Ok(None),
+            Value::Placeholder(p) => Ok(BoolArg::Dynamic(format!("CAST({p} AS BOOLEAN)"))),
+            Value::Number(_, _) => Err(EngineError::new(
+                "42883",
+                "argument must be type boolean, not type integer",
+            )),
+            _ => Ok(BoolArg::Dynamic(format!("CAST(({e}) AS BOOLEAN)"))),
         },
-        _ => Ok(None),
+        _ => Ok(BoolArg::Dynamic(format!("CAST(({e}) AS BOOLEAN)"))),
     }
 }
 fn session_function(
@@ -581,34 +613,64 @@ fn session_function(
         ("current_user" | "session_user" | "user", 0) => quote_literal(&scope.principal),
         ("pg_backend_pid", 0) => pid.to_string(),
         ("current_schemas", 1) => {
-            let mut paths = paths;
-            if parse_pg_bool_literal(a[0])? == Some(true)
-                && !paths.iter().any(|p| p == "pg_catalog")
-            {
-                paths.insert(0, "pg_catalog".into());
-            }
-            format!(
+            let without_pg = format!(
                 "CAST([{}] AS VARCHAR[])",
                 paths
                     .iter()
                     .map(|s| quote_literal(s))
                     .collect::<Vec<_>>()
                     .join(",")
-            )
+            );
+            let mut with_pg_paths = paths.clone();
+            if !with_pg_paths.iter().any(|p| p == "pg_catalog") {
+                with_pg_paths.insert(0, "pg_catalog".into());
+            }
+            let with_pg = format!(
+                "CAST([{}] AS VARCHAR[])",
+                with_pg_paths
+                    .iter()
+                    .map(|s| quote_literal(s))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            match parse_pg_bool_arg(a[0])? {
+                BoolArg::Null => "NULL::VARCHAR[]".into(),
+                BoolArg::Literal(true) => with_pg,
+                BoolArg::Literal(false) => without_pg,
+                BoolArg::Dynamic(cond) => format!(
+                    "CASE WHEN ({cond}) IS NULL THEN NULL::VARCHAR[] WHEN ({cond}) THEN {with_pg} ELSE {without_pg} END"
+                ),
+            }
         }
         ("current_setting", 1 | 2) => {
             let name = string(a[0]).ok_or_else(|| {
                 EngineError::unsupported("current_setting requires a literal parameter name")
             })?;
             let missing_ok = if a.len() == 2 {
-                parse_pg_bool_literal(a[1])?
+                parse_pg_bool_arg(a[1])?
             } else {
-                None
+                BoolArg::Literal(false)
             };
+            if matches!(missing_ok, BoolArg::Null) {
+                return Ok(Some("NULL::VARCHAR".into()));
+            }
             match setting(session, scope, name) {
-                Ok(v) => quote_literal(&v),
-                Err(_) if missing_ok == Some(true) => "NULL::VARCHAR".into(),
-                Err(e) => return Err(e),
+                Ok(v) => match missing_ok {
+                    BoolArg::Dynamic(cond) => {
+                        let qv = quote_literal(&v);
+                        format!("CASE WHEN ({cond}) IS NULL THEN NULL::VARCHAR ELSE {qv} END")
+                    }
+                    _ => quote_literal(&v),
+                },
+                Err(e) => match missing_ok {
+                    BoolArg::Literal(true) => "NULL::VARCHAR".into(),
+                    BoolArg::Dynamic(_) => {
+                        return Err(EngineError::unsupported(
+                            "current_setting missing_ok requires a constant boolean literal when parameter is unrecognized",
+                        ));
+                    }
+                    _ => return Err(e),
+                },
             }
         }
         _ => return Ok(None),
@@ -806,25 +868,57 @@ pub fn plan_with_parameters(
     if let ControlFlow::Break(e) = Visit::visit(&statement, &mut classify) {
         return Err(e);
     }
-    if declared.values().any(|t| matches!(t, PgType::Catalog(_))) {
+    let explain_without_catalog = if matches!(statement, Statement::Explain { .. }) {
+        let mut explain_system = false;
+        struct ExplainRelCheck<'a> {
+            found: &'a mut bool,
+        }
+        impl Visitor for ExplainRelCheck<'_> {
+            type Break = EngineError;
+            fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<Self::Break> {
+                if let TableFactor::Table {
+                    name, args: None, ..
+                } = t
+                    && attempt!(relation(name)).is_some()
+                {
+                    *self.found = true;
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        if let ControlFlow::Break(e) = Visit::visit(
+            &statement,
+            &mut ExplainRelCheck {
+                found: &mut explain_system,
+            },
+        ) {
+            return Err(e);
+        }
+        !explain_system
+    } else {
+        false
+    };
+    if declared.values().any(|t| matches!(t, PgType::Catalog(_))) && !explain_without_catalog {
         classify.system = true;
     }
     // Business functions use the same session values, while the existing Analyzer retains policy control.
-    if !classify.system || classify.business {
-        let mut referenced_system = false;
-        let flow = visit_relations(&statement, |n| {
-            if attempt!(relation(n)).is_some() {
-                referenced_system = true;
+    if !classify.system || classify.business || explain_without_catalog {
+        if !explain_without_catalog {
+            let mut referenced_system = false;
+            let flow = visit_relations(&statement, |n| {
+                if attempt!(relation(n)).is_some() {
+                    referenced_system = true;
+                }
+                ControlFlow::<EngineError>::Continue(())
+            });
+            if let ControlFlow::Break(e) = flow {
+                return Err(e);
             }
-            ControlFlow::<EngineError>::Continue(())
-        });
-        if let ControlFlow::Break(e) = flow {
-            return Err(e);
-        }
-        if referenced_system {
-            return Err(EngineError::unsupported(
-                "mixed system catalog and business relations are unsupported",
-            ));
+            if referenced_system {
+                return Err(EngineError::unsupported(
+                    "mixed system catalog and business relations are unsupported",
+                ));
+            }
         }
         struct BusinessSessionRewrite<'a> {
             session: &'a SessionContext,
@@ -892,6 +986,11 @@ pub fn plan_with_parameters(
             return Err(e);
         }
         return Ok(CompatibilityPlan::Business(statement.to_string()));
+    }
+    if matches!(statement, Statement::Explain { .. }) {
+        return Err(EngineError::unsupported(
+            "EXPLAIN on system catalog queries is not supported",
+        ));
     }
     if !matches!(statement, Statement::Query(_)) {
         return Err(EngineError::unsupported("system catalogs are read-only"));
@@ -1376,9 +1475,10 @@ impl Rewrite<'_> {
                 BinaryOperator::PGRegexIMatch | BinaryOperator::PGRegexNotIMatch
             );
             return Ok(Some(format!(
-                "{}regexp_matches({left},{right}{})",
-                if not { "NOT " } else { "" },
-                if insensitive { ",'i'" } else { "" }
+                "{}regexp_matches({left},{right}{}){}",
+                if not { "(NOT " } else { "" },
+                if insensitive { ",'i'" } else { "" },
+                if not { ")" } else { "" }
             )));
         }
         if let Expr::Cast {
@@ -1760,6 +1860,8 @@ impl Rewrite<'_> {
                     "floor",
                     "ceil",
                     "string_agg",
+                    "json_build_object",
+                    "pg_typeof",
                     "bool_and",
                     "bool_or",
                 ];

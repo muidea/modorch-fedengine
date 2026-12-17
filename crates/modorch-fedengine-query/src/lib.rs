@@ -256,6 +256,7 @@ impl QueryHandler {
                             returning: None,
                             guarded_mutation: None,
                             guarded_ddl: None,
+                            explain_redactions: vec![],
                             session_timezone: session_tz.duckdb_zone.clone(),
                         },
                         Box::new((
@@ -536,14 +537,29 @@ impl QueryHandler {
             verified_index_owner = Some(owners[0].table.clone());
         }
         let generations = registry.generations(analysis.sources.iter().cloned());
+        let shared_leases = Arc::new((instance, reads));
         let (prepare, parameters, mut wire_types) =
             query_parameters(r, &r.sql, &generations, &Default::default())?;
         if prepare && analysis.kind == Kind::Query && wire_types.iter().any(Option::is_none) {
-            let mut table_columns = std::collections::BTreeMap::new();
+            let mut table_columns: std::collections::BTreeMap<String, Vec<(String, PgType)>> =
+                std::collections::BTreeMap::new();
             if !analysis.objects.is_empty() {
                 let schema_runtime = self.runtime.acquire().map_err(message_error)?;
-                for obj in analysis.objects.iter().take(16) {
-                    let probe_sql = format!("SELECT * FROM {} WHERE false", obj.sql());
+                for obj in analysis.objects.iter().take(32) {
+                    if r.cancel.is_cancelled() {
+                        return Err(EngineError::new(
+                            "57014",
+                            "query canceled during parameter inference",
+                        ));
+                    }
+                    let _ = remaining(r)?;
+                    let raw_probe = format!("SELECT * FROM {} WHERE false", obj.sql());
+                    let probe_sql = modorch_fedengine_ddl::rewrite_pushdown_with_timezone(
+                        &raw_probe,
+                        &analysis.sources,
+                        &definitions,
+                        &session_tz.duckdb_zone,
+                    )?;
                     let probe_reply = schema_runtime
                         .port
                         .submit(
@@ -564,18 +580,34 @@ impl QueryHandler {
                                 returning: None,
                                 guarded_mutation: None,
                                 guarded_ddl: None,
+                                explain_redactions: vec![],
                                 session_timezone: session_tz.duckdb_zone.clone(),
                             },
-                            Box::new(()),
+                            Box::new((
+                                self.runtime.acquire().map_err(message_error)?,
+                                self.registry.acquire().map_err(message_error)?,
+                                shared_leases.clone(),
+                            )),
                         )
                         .await;
-                    if let Ok(RuntimeReply::Prepared(desc)) = probe_reply {
-                        let cols = desc
-                            .columns
-                            .into_iter()
-                            .map(|c| (c.name.to_ascii_lowercase(), c.data_type))
-                            .collect::<std::collections::BTreeMap<_, _>>();
-                        table_columns.insert(obj.sql(), cols);
+                    match probe_reply {
+                        Ok(RuntimeReply::Prepared(desc)) => {
+                            let cols = desc
+                                .columns
+                                .into_iter()
+                                .map(|c| (c.name, c.data_type))
+                                .collect::<Vec<_>>();
+                            table_columns.insert(obj.sql(), cols);
+                        }
+                        Err(e)
+                            if matches!(
+                                e.sqlstate,
+                                "57014" | "57P01" | "53300" | "42P01" | "42501" | "08006"
+                            ) =>
+                        {
+                            return Err(e);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -676,12 +708,28 @@ impl QueryHandler {
             Kind::Delete => StatementKind::Delete,
             Kind::Ddl => StatementKind::Ddl,
         };
+        let explain_redactions =
+            if analysis.command == "EXPLAIN" && scope.virtual_database.is_some() {
+                let mut aliases = definitions
+                    .iter()
+                    .filter(|d| analysis.sources.contains(&d.id) && !d.catalog_alias.is_empty())
+                    .map(|d| d.catalog_alias.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                aliases.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+                aliases
+                    .into_iter()
+                    .map(|alias| (alias, "[internal-catalog]".to_string()))
+                    .collect()
+            } else {
+                vec![]
+            };
         let runtime = self.runtime.acquire().map_err(message_error)?;
         let ownership = Box::new((
             self.runtime.acquire().map_err(message_error)?,
             registry,
-            instance,
-            reads,
+            shared_leases,
             writes,
         ));
         let reply = runtime
@@ -708,6 +756,7 @@ impl QueryHandler {
                     returning,
                     guarded_mutation,
                     guarded_ddl,
+                    explain_redactions,
                     session_timezone: session_tz.duckdb_zone,
                 },
                 ownership,

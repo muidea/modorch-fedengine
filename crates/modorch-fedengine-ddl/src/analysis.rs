@@ -111,6 +111,13 @@ fn split_pg_fallback_statements(sql: &str) -> Result<Option<Vec<String>>> {
                 Statement::Query(_) | Statement::Set(_) | Statement::Reset(_) => {
                     out.push(stmts[0].to_string());
                 }
+                Statement::Explain {
+                    describe_alias: DescribeAlias::Explain,
+                    statement,
+                    ..
+                } if matches!(statement.as_ref(), Statement::Query(_)) => {
+                    out.push(stmts[0].to_string());
+                }
                 _ if multi => {
                     return Err(EngineError::unsupported(
                         "multi-statement messages containing writes, DDL or transaction commands are disabled",
@@ -164,6 +171,13 @@ impl Analyzer {
                         matches!(
                             s,
                             Statement::Query(_) | Statement::Set(_) | Statement::Reset(_)
+                        ) || matches!(
+                            s,
+                            Statement::Explain {
+                                describe_alias: DescribeAlias::Explain,
+                                statement,
+                                ..
+                            } if matches!(statement.as_ref(), Statement::Query(_))
                         )
                     })
                 {
@@ -865,13 +879,18 @@ pub(crate) fn validate_explain_statement(stmt: &mut Statement) -> Result<()> {
         let raw = match fmt_kind {
             AnalyzeFormatKind::Keyword(f) | AnalyzeFormatKind::Assignment(f) => f.to_string(),
         };
-        let norm = raw.to_ascii_lowercase();
-        if !matches!(norm.as_str(), "text" | "json" | "graphviz") {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !matches!(
+            norm.as_str(),
+            "default" | "text" | "json" | "html" | "graphviz" | "yaml"
+        ) {
             return Err(EngineError::unsupported(format!(
                 "EXPLAIN FORMAT {raw:?} is not supported"
             )));
         }
-        format_value = Some(norm);
+        if norm != "default" {
+            format_value = Some(norm);
+        }
     }
     if let Some(opts) = options {
         let mut analyze_set = *analyze;

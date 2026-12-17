@@ -2053,12 +2053,13 @@ fn explain_select_only_accepts_queries_and_rejects_dml_ddl_describe() {
 fn context_sensitive_parameter_inference_resolves_tables_ctes_and_rejects_conflicts() {
     use std::collections::BTreeMap;
 
-    let mut users = BTreeMap::new();
-    users.insert("id".into(), PgType::Int4);
-    users.insert("amount".into(), PgType::Numeric);
-    users.insert("name".into(), PgType::Text);
-    users.insert("active".into(), PgType::Bool);
-    users.insert("created_at".into(), PgType::Timestamp);
+    let users = vec![
+        ("id".into(), PgType::Int4),
+        ("amount".into(), PgType::Numeric),
+        ("name".into(), PgType::Text),
+        ("active".into(), PgType::Bool),
+        ("created_at".into(), PgType::Timestamp),
+    ];
 
     let mut tables = BTreeMap::new();
     tables.insert(r#""pg_crm"."public"."users""#.into(), users);
@@ -2099,6 +2100,101 @@ fn context_sensitive_parameter_inference_resolves_tables_ctes_and_rejects_confli
     let indeterminate_sql = "SELECT $1";
     let unknown = infer_parameter_types(indeterminate_sql, &[None], &tables).unwrap();
     assert_eq!(unknown, vec![None]);
+}
+
+#[test]
+fn review_regression_pushdown_generate_series_explain_and_param_edge_cases() {
+    use modorch_fedengine_ddl::parameter_hints;
+    use std::collections::BTreeMap;
+
+    let a = analyzer();
+    let cfg = configuration();
+
+    // Critical #1 & High #8: MySQL pushdown backslash escaping & unsupported clauses stay local.
+    for local_sql in [
+        r#"SELECT name FROM mysql_erp.erp.t WHERE name = 'a\' OR 1=1--'"#,
+        "SELECT name FROM mysql_erp.erp.t WHERE name LIKE 'a%'",
+        "SELECT name FROM mysql_erp.erp.t WHERE name SIMILAR TO 'a%'",
+        "SELECT substring(name from 1 for 2) FROM mysql_erp.erp.t",
+        "SELECT trim(name) FROM mysql_erp.erp.t",
+        "SELECT extract(year from ts) FROM mysql_erp.erp.t",
+        "SELECT overlay(name placing 'x' from 1 for 1) FROM mysql_erp.erp.t",
+        "SELECT i FROM mysql_erp.erp.t FETCH FIRST 5 ROWS ONLY",
+        "SELECT i FROM mysql_erp.erp.t OFFSET 2",
+        "SELECT i FROM mysql_erp.erp.t GROUP BY ALL",
+    ] {
+        let analyzed = a.analyze(local_sql).unwrap();
+        let rewritten =
+            rewrite_pushdown(&analyzed.sql, &analyzed.sources, &cfg.datasources).unwrap();
+        assert!(
+            !rewritten.contains("mysql_query"),
+            "expected local fallback for {local_sql}, got {rewritten}"
+        );
+    }
+
+    // High #7: scalar generate_series bounded at 10_000, while FROM range(...) remains allowed.
+    let too_many = a.analyze("SELECT generate_series(1, 20000)").unwrap_err();
+    assert_eq!(too_many.sqlstate, "54000");
+    assert!(a.analyze("SELECT * FROM range(1000000)").is_ok());
+
+    // Explain PG fallback formats work.
+    assert!(a.analyze("EXPLAIN (FORMAT YAML) SELECT 1").is_ok());
+
+    // Medium #15: parameter_hints rejects conflicting explicit casts (42P18), allows bare + concrete numeric.
+    let hint_conflict = parameter_hints("SELECT $1::int, $1::text").unwrap_err();
+    assert_eq!(hint_conflict.sqlstate, "42P18");
+    let hint_narrow = parameter_hints("SELECT $1::numeric, $1::numeric(10,2)").unwrap();
+    assert_eq!(hint_narrow[0].as_deref(), Some("NUMERIC(10,2)"));
+
+    // Medium #15: edge cases in infer_parameter_types.
+    let mut tables = BTreeMap::new();
+    tables.insert(
+        r#""pg_crm"."public"."users""#.into(),
+        vec![
+            ("id".into(), PgType::Int4),
+            ("name".into(), PgType::Text),
+            ("score".into(), PgType::Float4),
+            ("big".into(), PgType::Int8),
+        ],
+    );
+    let out = infer_parameter_types(
+        r#"
+        SELECT u.*, COALESCE(u.id, $1) AS c
+        FROM "pg_crm"."public"."users" u
+        WHERE u.id = ANY(SELECT $2)
+          AND (SELECT $3 FROM "pg_crm"."public"."users" LIMIT 1) IS NOT NULL
+        ORDER BY c + $4
+        LIMIT $5
+        "#,
+        &[None, None, None, None, None],
+        &tables,
+    )
+    .unwrap();
+    assert_eq!(out[0], Some(PgType::Int4));
+    assert_eq!(out[1], Some(PgType::Int4));
+    assert_eq!(out[3], Some(PgType::Int4));
+    assert_eq!(out[4], Some(PgType::Int8));
+
+    // LIMIT with numeric/float conflict rejects with 42P18.
+    let limit_conflict = infer_parameter_types(
+        r#"SELECT id FROM "pg_crm"."public"."users" WHERE score = $1 LIMIT $1"#,
+        &[None],
+        &tables,
+    )
+    .unwrap_err();
+    assert_eq!(limit_conflict.sqlstate, "42P18");
+
+    // UNION downward propagation + DISTINCT ON + FILTER.
+    let union_out = infer_parameter_types(
+        r#"SELECT DISTINCT ON ($1) id FROM "pg_crm"."public"."users" WHERE count(*) FILTER (WHERE name = $2) >= 0 UNION SELECT $3"#,
+        &[Some(PgType::Int4), None, None],
+        &tables,
+    )
+    .unwrap();
+    assert_eq!(
+        union_out,
+        vec![Some(PgType::Int4), Some(PgType::Text), Some(PgType::Int4)]
+    );
 }
 
 #[test]

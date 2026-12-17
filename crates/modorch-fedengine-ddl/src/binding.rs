@@ -444,8 +444,14 @@ impl VisitorMut for Binder<'_> {
                 ..
             } => {
                 self.builtin_relation = Some(name.clone());
-                let name = name.to_string().to_lowercase();
-                if !["range", "generate_series"].contains(&name.as_str()) {
+                let name_lower = name.to_string().to_lowercase();
+                if let Some(short) = name_lower.strip_prefix("pg_catalog.")
+                    && short == "generate_series"
+                {
+                    *name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(
+                        "generate_series",
+                    ))]);
+                } else if !["range", "generate_series"].contains(&name_lower.as_str()) {
                     return ControlFlow::Break(EngineError::denied(
                         "table function is not allowed",
                     ));
@@ -610,6 +616,11 @@ impl VisitorMut for Binder<'_> {
                     "function is not in the safe function whitelist",
                 ));
             }
+            if name == "generate_series"
+                && let Err(err) = validate_scalar_generate_series(f)
+            {
+                return ControlFlow::Break(err);
+            }
             if name == "timezone"
                 && let FunctionArguments::List(arg_list) = &mut f.args
                 && arg_list.args.len() == 2
@@ -712,6 +723,75 @@ pub(super) fn validate_scalar_type(ty: &DataType) -> Result<()> {
     }
     Ok(())
 }
+fn parse_const_i128(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::Value(v) => match &v.value {
+            Value::Number(s, false) => s.parse::<i128>().ok(),
+            _ => None,
+        },
+        Expr::UnaryOp { op, expr } => match op {
+            UnaryOperator::Plus => parse_const_i128(expr),
+            UnaryOperator::Minus => parse_const_i128(expr).and_then(i128::checked_neg),
+            _ => None,
+        },
+        Expr::Nested(inner) => parse_const_i128(inner),
+        Expr::Cast { expr, .. } => parse_const_i128(expr),
+        _ => None,
+    }
+}
+
+fn validate_scalar_generate_series(f: &Function) -> Result<()> {
+    const MAX_SCALAR_SERIES_LEN: i128 = 10_000;
+    let FunctionArguments::List(list) = &f.args else {
+        return Err(EngineError::new(
+            "54000",
+            "scalar generate_series requires 2 or 3 bounded constant integer arguments",
+        ));
+    };
+    if !list.clauses.is_empty() || !(2..=3).contains(&list.args.len()) {
+        return Err(EngineError::new(
+            "54000",
+            "scalar generate_series requires 2 or 3 bounded constant integer arguments",
+        ));
+    }
+    let mut vals = Vec::with_capacity(list.args.len());
+    for arg in &list.args {
+        let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
+            return Err(EngineError::new(
+                "54000",
+                "scalar generate_series requires bounded constant integer arguments",
+            ));
+        };
+        let Some(v) = parse_const_i128(e) else {
+            return Err(EngineError::new(
+                "54000",
+                "scalar generate_series requires bounded constant integer arguments (max 10000 elements)",
+            ));
+        };
+        vals.push(v);
+    }
+    let start = vals[0];
+    let stop = vals[1];
+    let step = vals.get(2).copied().unwrap_or(1);
+    if step == 0 {
+        return Err(EngineError::new("22023", "step size cannot equal zero"));
+    }
+    let len = if (step > 0 && start > stop) || (step < 0 && start < stop) {
+        0
+    } else {
+        let span = (stop - start).abs();
+        let abs_step = step.abs();
+        span / abs_step + 1
+    };
+    if len > MAX_SCALAR_SERIES_LEN {
+        return Err(EngineError::new(
+            "54000",
+            format!("scalar generate_series exceeds {MAX_SCALAR_SERIES_LEN} elements"),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_decimal_info(info: &ExactNumberInfo) -> Result<()> {
     match info {
         ExactNumberInfo::None => Ok(()),

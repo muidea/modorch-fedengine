@@ -21,7 +21,7 @@ pub(super) fn describe(
         let mut inner_stmt = conn
             .prepare(&format!("DESCRIBE {inner_sql}"))
             .map_err(engine_error)?;
-        let nulls = vec![Value::Null; count];
+        let nulls = vec![Value::Null; inner_stmt.parameter_count()];
         let mut rows = inner_stmt
             .query(params_from_iter(nulls.iter()))
             .map_err(engine_error)?;

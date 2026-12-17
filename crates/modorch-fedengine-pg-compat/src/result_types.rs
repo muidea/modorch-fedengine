@@ -253,7 +253,8 @@ pub(crate) fn infer(expr: &Expr, b: &Bindings) -> Option<ColumnMeta> {
                 | "obj_description"
                 | "col_description"
                 | "pg_get_userbyid"
-                | "pg_encoding_to_char" => new(PgType::Text),
+                | "pg_encoding_to_char"
+                | "pg_typeof" => new(PgType::Text),
                 "to_regclass" => new(PgType::Catalog(2205)),
                 "current_schemas" => new(PgType::Catalog(1009)),
                 "pg_backend_pid" | "array_upper" | "array_lower" | "array_length"

@@ -1313,6 +1313,65 @@ async fn pg_adapter_loaded_compat_semantics() {
         "{agg_rows:?}"
     );
 
+    // High #9: negated regex precedence.
+    let regex_row = client
+        .query_one("SELECT ('a' !~ 'b' AND false), ('a' !~ 'b')", &[])
+        .await
+        .unwrap();
+    assert!(!regex_row.get::<_, bool>(0));
+    assert!(regex_row.get::<_, bool>(1));
+
+    // High #11: substring positional clamping & negative length 22011.
+    let substr_row = client
+        .query_one(
+            "SELECT substring('abcdef', 2), substring('abcdef', -1), substring('abc' FROM 0 FOR 2)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(substr_row.get::<_, &str>(0), "bcdef");
+    assert_eq!(substr_row.get::<_, &str>(1), "abcdef");
+    assert_eq!(substr_row.get::<_, &str>(2), "a");
+    let neg_substr = client
+        .simple_query("SELECT substring('abc' FROM 1 FOR -1)")
+        .await
+        .unwrap_err();
+    assert_eq!(neg_substr.code().unwrap().code(), "22011");
+
+    let dyn_stmt = client
+        .prepare_typed("SELECT substring('abc' FROM 1 FOR $1)", &[Type::INT4])
+        .await
+        .unwrap();
+    let dyn_ok = client.query_one(&dyn_stmt, &[&2i32]).await.unwrap();
+    assert_eq!(dyn_ok.get::<_, &str>(0), "ab");
+    let dyn_neg = client.query_one(&dyn_stmt, &[&-1i32]).await.unwrap_err();
+    assert_eq!(dyn_neg.code().unwrap().code(), "22011");
+
+    // Medium #17 & Low: EXPLAIN SELECT version(), pg_typeof fallback, to_char(NULL), current_setting dynamic boolean.
+    let explain_ver = client
+        .simple_query("EXPLAIN SELECT version()")
+        .await
+        .unwrap();
+    assert!(
+        explain_ver
+            .iter()
+            .any(|m| matches!(m, SimpleQueryMessage::Row(_)))
+    );
+    let to_char_null = client
+        .query_one("SELECT to_char(DATE '2026-06-15', NULL::text)", &[])
+        .await
+        .unwrap();
+    assert_eq!(to_char_null.get::<_, Option<String>>(0), None);
+    let misc_row = client
+        .query_one(
+            "SELECT current_setting('TimeZone', 'true'::bool), current_setting('missing.setting', NULL::bool)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(misc_row.get::<_, Option<String>>(0).is_some());
+    assert_eq!(misc_row.get::<_, Option<String>>(1), None);
+
     drop(client);
     task.await.unwrap();
     engine.shutdown_until_drained().await.unwrap();

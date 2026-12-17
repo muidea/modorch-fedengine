@@ -88,7 +88,10 @@ impl ExecutionPort for DuckdbRuntime {
             let result=(||->Result<()>{
                 if request.cancel.is_cancelled(){return Err(EngineError::new("57014","query canceled before start"));}
                 let cloning = Instant::now();
-                let conn=root.lock().unwrap().try_clone().map_err(engine_error)?;
+                let (conn, pg_adapter_loaded) = {
+                    let guard = root.lock().unwrap();
+                    (guard.try_clone().map_err(engine_error)?, guard.pg_adapter_loaded)
+                };
                 if cloning.elapsed()>Duration::from_millis(100) { tracing::debug!(elapsed_ms=cloning.elapsed().as_secs_f64()*1000., "query connection acquisition delayed"); }
                 conn.execute_batch(modorch_fedengine_pg_compat::EXECUTION_SETTINGS).map_err(engine_error)?;
                 let session_tz = request.session_timezone.trim();
@@ -99,7 +102,7 @@ impl ExecutionPort for DuckdbRuntime {
                 *interrupt.lock().unwrap()=Some(conn.interrupt_handle());
                 if request.cancel.is_cancelled(){return Err(EngineError::new("57014","query canceled before execution"));}
                 if request.metadata.is_some(){conn.execute_batch("SET lambda_syntax='ENABLE_SINGLE_ARROW'; BEGIN TRANSACTION").map_err(engine_error)?;}
-                let result=run(&conn,&request,&config,&registry,WorkerOutput{sender:&tx,metadata:&mut metadata,completion:completion_tx},&metrics);
+                let result=run(&conn,&request,&config,&registry,WorkerOutput{sender:&tx,metadata:&mut metadata,completion:completion_tx},&metrics,pg_adapter_loaded);
                 if request.metadata.is_some(){let _=conn.execute_batch("ROLLBACK");}
                 *interrupt.lock().unwrap()=None;
                 result

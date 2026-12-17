@@ -931,6 +931,7 @@ mod tests {
             }),
             guarded_mutation: None,
             guarded_ddl: None,
+            explain_redactions: vec![],
             session_timezone: "UTC".into(),
         };
         execute_local_returning(

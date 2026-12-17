@@ -415,6 +415,7 @@ pub struct ExecuteRequest {
     pub guarded_mutation: Option<GuardedMutationPlan>,
     pub guarded_ddl: Option<GuardedDdlPlan>,
     pub session_timezone: String,
+    pub explain_redactions: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]

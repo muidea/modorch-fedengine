@@ -18,6 +18,7 @@ pub(super) struct DuckdbInstance {
 // Every storage/runtime root Arc retains this pair, including retained work.
 pub(super) struct RootConnection {
     connection: Connection,
+    pub(super) pg_adapter_loaded: bool,
     _claim: Option<crate::file_claim::FileClaim>,
 }
 impl std::ops::Deref for RootConnection {
@@ -53,11 +54,15 @@ impl Lifecycle for InstanceInitiator {
         let connection = ctx
             .tasks
             .spawn_blocking_io(move |_| {
+                let mut pg_adapter_loaded = false;
                 let (conn, claim) = crate::file_claim::open(&config.duckdb.database_path, || {
-                    initialize_local(&config)
+                    let (conn, loaded) = initialize_local_inner(&config, true)?;
+                    pg_adapter_loaded = loaded;
+                    Ok(conn)
                 })?;
                 let conn = RootConnection {
                     connection: conn,
+                    pg_adapter_loaded,
                     _claim: claim,
                 };
                 crate::storage::initialize(&conn, &config).map_err(fw)?;
@@ -97,15 +102,19 @@ impl Initiator for InstanceInitiator {
         Ok(())
     }
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn initialize_local(config: &Config) -> FrameworkResult<Connection> {
-    initialize_local_inner(config, true)
+    initialize_local_inner(config, true).map(|(conn, _)| conn)
 }
 
 pub(super) fn initialize_local_isolated(config: &Config) -> FrameworkResult<Connection> {
-    initialize_local_inner(config, false)
+    initialize_local_inner(config, false).map(|(conn, _)| conn)
 }
 
-fn initialize_local_inner(config: &Config, load_pg_adapter: bool) -> FrameworkResult<Connection> {
+fn initialize_local_inner(
+    config: &Config,
+    load_pg_adapter: bool,
+) -> FrameworkResult<(Connection, bool)> {
     let d = &config.duckdb;
     if d.database_path != ":memory:"
         && let Some(parent) = std::path::Path::new(&d.database_path)
@@ -168,17 +177,18 @@ fn initialize_local_inner(config: &Config, load_pg_adapter: bool) -> FrameworkRe
     crate::functions::register(&conn)
         .map_err(engine_error)
         .map_err(fw)?;
+    let mut pg_adapter_loaded = false;
     if load_pg_adapter
         && !modorch_fedengine_core::plugins::extension_directories(&config.duckdb).is_empty()
-        && crate::extensions::provisioned_in_config(&config.duckdb, "pg_adapter").map_err(fw)?
     {
         let path =
             crate::extensions::verify_extension_path(&config.duckdb, "pg_adapter").map_err(fw)?;
         conn.execute_batch(&format!("LOAD {}", quote_literal(&path.to_string_lossy())))
             .map_err(engine_error)
             .map_err(fw)?;
+        pg_adapter_loaded = true;
     }
-    Ok(conn)
+    Ok((conn, pg_adapter_loaded))
 }
 
 #[cfg(test)]
@@ -379,11 +389,12 @@ mod tests {
         };
 
         let pg_entry = copy_entry("postgres", &builtin);
+        let pg_adapter_entry = copy_entry("pg_adapter", &builtin);
         std::fs::write(
             builtin.join("manifest.json"),
             serde_json::to_vec(&serde_json::json!({
                 "duckdb_version": "v2.0.0",
-                "extensions": { "postgres": pg_entry }
+                "extensions": { "postgres": pg_entry, "pg_adapter": pg_adapter_entry }
             }))
             .unwrap(),
         )
@@ -429,5 +440,17 @@ mod tests {
                 .to_string()
                 .contains("is not installed")
         );
+
+        // Missing pg_adapter in builtin manifest must fail closed.
+        std::fs::write(
+            builtin.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "duckdb_version": "v2.0.0",
+                "extensions": { "postgres": pg_entry }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(initialize_local(&config).is_err());
     }
 }

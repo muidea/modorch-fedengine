@@ -3,8 +3,28 @@ use modorch_fedengine_core::EngineError;
 pub(super) fn fw(e: EngineError) -> FrameworkError {
     FrameworkError::InvalidConfig(e.to_string())
 }
-fn first_diagnostic_line(msg: &str) -> &str {
-    msg.lines().next().unwrap_or("").trim()
+fn is_duckdb_line_footer(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("LINE ") {
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        digits > 0 && rest.as_bytes().get(digits) == Some(&b':')
+    } else {
+        false
+    }
+}
+
+fn diagnostic_body(msg: &str) -> String {
+    let mut parts = Vec::new();
+    for line in msg.lines() {
+        if is_duckdb_line_footer(line) {
+            break;
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    parts.join(" ")
 }
 
 fn parse_string_conversion_error(line: &str) -> Option<(&str, &str)> {
@@ -84,7 +104,7 @@ fn is_cast_out_of_range(line: &str) -> bool {
             && line.contains("value is out of range"))
         || (line.starts_with("invalid input error: casting value ")
             && line.contains("value is out of range"))
-        || line.contains("out of range error")
+        || line.starts_with("out of range error:")
         || is_string_numeric_overflow(line))
         && !line.is_empty()
 }
@@ -105,11 +125,13 @@ pub(super) fn engine_error(e: duckdb::Error) -> EngineError {
         _ => {}
     }
     let raw = e.to_string();
-    let text = first_diagnostic_line(&raw).to_lowercase();
+    let text = diagnostic_body(&raw).to_lowercase();
     let (code, message) = if text.starts_with("invalid input error: __fed_pg_division_by_zero")
         || text.starts_with("divide by zero error:")
     {
         ("22012", "division by zero")
+    } else if text.starts_with("invalid input error: __fed_neg_substr_len__") {
+        ("22011", "negative substring length not allowed")
     } else if text.starts_with("invalid input error: __fed_pg_relation_missing") {
         (
             "42P01",
@@ -158,12 +180,16 @@ pub(super) fn engine_error(e: duckdb::Error) -> EngineError {
         ("42883", "operator does not exist for the supplied types")
     } else if text.starts_with("binder error:") && text.contains("cannot combine types of ") {
         ("42804", "types cannot be matched")
-    } else if is_cast_out_of_range(&text) {
-        ("22003", "numeric value out of range")
     } else if (text.starts_with("conversion error:") || text.starts_with("invalid input error:"))
         && parse_string_conversion_error(&text).is_some()
     {
-        ("22P02", "invalid input syntax for the requested type")
+        if is_string_numeric_overflow(&text) {
+            ("22003", "numeric value out of range")
+        } else {
+            ("22P02", "invalid input syntax for the requested type")
+        }
+    } else if is_cast_out_of_range(&text) {
+        ("22003", "numeric value out of range")
     } else if text.starts_with("conversion error:")
         || (text.starts_with("invalid input error:")
             && (text.contains("could not convert")
@@ -246,6 +272,7 @@ pub(super) fn map_sqlstate(code: &str) -> &'static str {
         "22003" => "22003",
         "22007" => "22007",
         "22008" => "22008",
+        "22011" => "22011",
         "22012" => "22012",
         "22021" => "22021",
         "22023" => "22023",
@@ -271,6 +298,7 @@ pub(super) fn map_sqlstate(code: &str) -> &'static str {
         "42P01" => "42P01",
         "42P07" => "42P07",
         "42P18" => "42P18",
+        "53200" => "53200",
         "53300" => "53300",
         "54000" => "54000",
         "55000" => "55000",
@@ -362,6 +390,19 @@ mod tests {
             ),
             ("Out of Range Error: numeric field overflow", "22003"),
             (
+                "Conversion Error: Could not convert string 'out of range error' to INT32",
+                "22P02",
+            ),
+            ("Invalid Input Error: __fed_neg_substr_len__", "22011"),
+            (
+                "Conversion Error: Could not convert string '__fed_neg_substr_len__' to INTEGER",
+                "22P02",
+            ),
+            (
+                "IO Error: remote error\nDETAIL: permission denied for relation secret\nLINE 1: SELECT 1",
+                "42501",
+            ),
+            (
                 "Binder Error: Some unrelated binder failure\nLINE 1: SELECT 'permission denied'",
                 "XX000",
             ),
@@ -369,5 +410,7 @@ mod tests {
             let err = duckdb::Error::DuckDBFailure(duckdb::ffi::Error::new(1), Some(msg.into()));
             assert_eq!(engine_error(err).sqlstate, expected_state, "{msg}");
         }
+        assert_eq!(map_sqlstate("22011"), "22011");
+        assert_eq!(map_sqlstate("53200"), "53200");
     }
 }

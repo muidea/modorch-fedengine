@@ -80,38 +80,78 @@ pub fn compact_parameters(sql: &str) -> Result<(String, Vec<usize>)> {
 pub fn infer_parameter_types(
     sql: &str,
     existing: &[Option<PgType>],
-    table_columns: &BTreeMap<String, BTreeMap<String, PgType>>,
+    table_columns: &BTreeMap<String, Vec<(String, PgType)>>,
 ) -> Result<Vec<Option<PgType>>> {
-    let mut inferred: Vec<Option<PgType>> = vec![None; existing.len()];
     if !existing.iter().any(Option::is_none) {
         return Ok(existing.to_vec());
     }
     let statements = parse_parameter_sql(sql)?;
     let empty_scope = ParamScope::new(table_columns);
+    let mut ctx = InferCtx {
+        existing,
+        inferred: vec![None; existing.len()],
+        integer_only: vec![false; existing.len()],
+    };
     for stmt in &statements {
-        infer_statement(stmt, &empty_scope, &mut inferred)?;
+        infer_statement(stmt, &empty_scope, &mut ctx)?;
     }
     let mut out = Vec::with_capacity(existing.len());
-    for (orig, ctx) in existing.iter().zip(inferred.into_iter()) {
-        out.push(orig.or(ctx));
+    for (orig, inferred) in existing.iter().zip(ctx.inferred.into_iter()) {
+        out.push(orig.or(inferred));
     }
     Ok(out)
 }
 
+struct InferCtx<'a> {
+    existing: &'a [Option<PgType>],
+    inferred: Vec<Option<PgType>>,
+    integer_only: Vec<bool>,
+}
+
+impl InferCtx<'_> {
+    fn known(&self, idx: usize) -> Option<PgType> {
+        self.existing
+            .get(idx)
+            .copied()
+            .flatten()
+            .or_else(|| self.inferred.get(idx).copied().flatten())
+    }
+}
+
 struct ParamScope<'a> {
-    tables: &'a BTreeMap<String, BTreeMap<String, PgType>>,
-    ctes: BTreeMap<String, BTreeMap<String, PgType>>,
-    relations: BTreeMap<String, BTreeMap<String, PgType>>,
+    tables: &'a BTreeMap<String, Vec<(String, PgType)>>,
+    ctes: BTreeMap<String, Vec<(String, PgType)>>,
+    relations: BTreeMap<String, Vec<(String, PgType)>>,
+    qualified_relations: BTreeMap<(String, String), Vec<(String, PgType)>>,
+    from_order: Vec<Vec<(String, PgType)>>,
     unqualified: BTreeMap<String, Option<PgType>>,
     parent: Option<&'a ParamScope<'a>>,
 }
 
+fn lookup_col(cols: &[(String, PgType)], col: &str) -> Option<PgType> {
+    if let Some((_, ty)) = cols.iter().find(|(c, _)| c == col) {
+        return Some(*ty);
+    }
+    let mut matched: Option<PgType> = None;
+    for (c, ty) in cols {
+        if c.eq_ignore_ascii_case(col) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(*ty);
+        }
+    }
+    matched
+}
+
 impl<'a> ParamScope<'a> {
-    fn new(tables: &'a BTreeMap<String, BTreeMap<String, PgType>>) -> Self {
+    fn new(tables: &'a BTreeMap<String, Vec<(String, PgType)>>) -> Self {
         Self {
             tables,
             ctes: BTreeMap::new(),
             relations: BTreeMap::new(),
+            qualified_relations: BTreeMap::new(),
+            from_order: Vec::new(),
             unqualified: BTreeMap::new(),
             parent: None,
         }
@@ -122,34 +162,46 @@ impl<'a> ParamScope<'a> {
             tables: self.tables,
             ctes: BTreeMap::new(),
             relations: BTreeMap::new(),
+            qualified_relations: BTreeMap::new(),
+            from_order: Vec::new(),
             unqualified: BTreeMap::new(),
             parent: Some(self),
         }
     }
 
-    fn add_relation(&mut self, key: String, cols: BTreeMap<String, PgType>) {
+    fn add_relation(
+        &mut self,
+        key: String,
+        qualified: Option<(String, String)>,
+        cols: Vec<(String, PgType)>,
+    ) {
         for (col, ty) in &cols {
-            match self.unqualified.get(col) {
+            let lcol = col.to_ascii_lowercase();
+            match self.unqualified.get(&lcol) {
                 None => {
-                    self.unqualified.insert(col.clone(), Some(*ty));
+                    self.unqualified.insert(lcol, Some(*ty));
                 }
                 Some(Some(existing)) if *existing == *ty => {}
                 Some(_) => {
-                    self.unqualified.insert(col.clone(), None);
+                    self.unqualified.insert(lcol, None);
                 }
             }
+        }
+        self.from_order.push(cols.clone());
+        if let Some(q) = qualified {
+            self.qualified_relations.insert(q, cols.clone());
         }
         self.relations.insert(key, cols);
     }
 
-    fn lookup_cte(&self, name: &str) -> Option<BTreeMap<String, PgType>> {
+    fn lookup_cte(&self, name: &str) -> Option<Vec<(String, PgType)>> {
         if let Some(c) = self.ctes.get(name) {
             return Some(c.clone());
         }
         self.parent.and_then(|p| p.lookup_cte(name))
     }
 
-    fn lookup_table_cols(&self, name: &ObjectName) -> Option<BTreeMap<String, PgType>> {
+    fn lookup_table_cols(&self, name: &ObjectName) -> Option<Vec<(String, PgType)>> {
         let parts: Vec<String> = name
             .0
             .iter()
@@ -176,30 +228,56 @@ impl<'a> ParamScope<'a> {
             return Some(cols.clone());
         }
         let lower_quoted = quoted.to_ascii_lowercase();
-        self.tables
+        let mut ci_matches = self
+            .tables
             .iter()
-            .find(|(k, _)| k.to_ascii_lowercase() == lower_quoted)
-            .map(|(_, v)| v.clone())
+            .filter(|(k, _)| k.to_ascii_lowercase() == lower_quoted);
+        let first = ci_matches.next()?;
+        if ci_matches.next().is_some() {
+            return None;
+        }
+        Some(first.1.clone())
     }
 
     fn resolve_unqualified(&self, col: &str) -> Option<PgType> {
-        let key = col.to_ascii_lowercase();
-        if let Some(entry) = self.unqualified.get(&key) {
+        let lcol = col.to_ascii_lowercase();
+        let mut exact_ty: Option<PgType> = None;
+        let mut exact_count = 0usize;
+        for cols in &self.from_order {
+            if let Some((_, ty)) = cols.iter().find(|(c, _)| c == col) {
+                exact_ty = Some(*ty);
+                exact_count += 1;
+            }
+        }
+        if exact_count == 1 {
+            return exact_ty;
+        }
+        if let Some(entry) = self.unqualified.get(&lcol) {
             return *entry;
         }
-        self.parent.and_then(|p| p.resolve_unqualified(&key))
+        self.parent.and_then(|p| p.resolve_unqualified(col))
     }
 
-    fn resolve_qualified(&self, qualifier: &str, col: &str) -> Option<PgType> {
-        let q_key = qualifier.to_ascii_lowercase();
-        let c_key = col.to_ascii_lowercase();
-        if let Some(cols) = self.relations.get(&q_key)
-            && let Some(ty) = cols.get(&c_key)
-        {
-            return Some(*ty);
+    fn resolve_qualified_parts(&self, parts: &[Ident]) -> Option<PgType> {
+        let col = &parts.last()?.value;
+        if parts.len() >= 3 {
+            let schema = parts[parts.len() - 3].value.to_ascii_lowercase();
+            let table = parts[parts.len() - 2].value.to_ascii_lowercase();
+            if let Some(cols) = self.qualified_relations.get(&(schema, table))
+                && let Some(ty) = lookup_col(cols, col)
+            {
+                return Some(ty);
+            }
         }
-        self.parent
-            .and_then(|p| p.resolve_qualified(&q_key, &c_key))
+        if parts.len() >= 2 {
+            let q_key = parts[parts.len() - 2].value.to_ascii_lowercase();
+            if let Some(cols) = self.relations.get(&q_key)
+                && let Some(ty) = lookup_col(cols, col)
+            {
+                return Some(ty);
+            }
+        }
+        self.parent.and_then(|p| p.resolve_qualified_parts(parts))
     }
 }
 
@@ -210,20 +288,47 @@ fn parse_pg_placeholder(s: &str) -> Option<usize> {
         .and_then(|n| n.checked_sub(1))
 }
 
-fn record_inferred(inferred: &mut [Option<PgType>], idx: usize, ty: PgType) -> Result<()> {
-    let Some(slot) = inferred.get_mut(idx) else {
+fn record_inferred(
+    ctx: &mut InferCtx<'_>,
+    idx: usize,
+    ty: PgType,
+    integer_only: bool,
+) -> Result<()> {
+    if ctx.existing.get(idx).copied().flatten().is_some() {
+        return Ok(());
+    }
+    let Some(slot) = ctx.inferred.get_mut(idx) else {
         return Ok(());
     };
+    if integer_only {
+        ctx.integer_only[idx] = true;
+    }
+    let is_int_only = ctx.integer_only[idx];
+    if is_int_only && !matches!(ty, PgType::Int2 | PgType::Int4 | PgType::Int8) {
+        return Err(EngineError::new(
+            "42P18",
+            "parameter type cannot be determined due to integer-only constraint",
+        ));
+    }
     match *slot {
         None => *slot = Some(ty),
         Some(existing) => {
-            *slot = Some(merge_pg_types(existing, ty)?);
+            *slot = Some(merge_pg_types(existing, ty, is_int_only)?);
         }
     }
     Ok(())
 }
 
-fn merge_pg_types(a: PgType, b: PgType) -> Result<PgType> {
+fn merge_pg_types(a: PgType, b: PgType, integer_only: bool) -> Result<PgType> {
+    if integer_only
+        && (!matches!(a, PgType::Int2 | PgType::Int4 | PgType::Int8)
+            || !matches!(b, PgType::Int2 | PgType::Int4 | PgType::Int8))
+    {
+        return Err(EngineError::new(
+            "42P18",
+            "parameter type cannot be determined due to integer-only constraint",
+        ));
+    }
     if a == b {
         return Ok(a);
     }
@@ -240,14 +345,14 @@ fn merge_pg_types(a: PgType, b: PgType) -> Result<PgType> {
         (PgType::Int2 | PgType::Int4 | PgType::Int8, PgType::Numeric)
         | (PgType::Numeric, PgType::Int2 | PgType::Int4 | PgType::Int8) => Ok(PgType::Numeric),
         (PgType::Float4, PgType::Float8) | (PgType::Float8, PgType::Float4) => Ok(PgType::Float8),
-        (
-            PgType::Int2 | PgType::Int4 | PgType::Int8 | PgType::Numeric,
-            PgType::Float4 | PgType::Float8,
-        )
-        | (
-            PgType::Float4 | PgType::Float8,
-            PgType::Int2 | PgType::Int4 | PgType::Int8 | PgType::Numeric,
-        ) => Ok(PgType::Float8),
+        (PgType::Int8, PgType::Float4) | (PgType::Float4, PgType::Int8) => Err(EngineError::new(
+            "42P18",
+            "parameter type cannot be determined due to conflicting contexts",
+        )),
+        (PgType::Int2 | PgType::Int4 | PgType::Numeric, PgType::Float4 | PgType::Float8)
+        | (PgType::Float4 | PgType::Float8, PgType::Int2 | PgType::Int4 | PgType::Numeric)
+        | (PgType::Int8, PgType::Float8)
+        | (PgType::Float8, PgType::Int8) => Ok(PgType::Float8),
         (PgType::Date, PgType::Timestamp | PgType::Timestamptz)
         | (PgType::Timestamp | PgType::Timestamptz, PgType::Date) => Ok(b.max_temporal(a)),
         (PgType::Timestamp, PgType::Timestamptz) | (PgType::Timestamptz, PgType::Timestamp) => {
@@ -330,33 +435,54 @@ fn data_type_to_pg_type(dt: &DataType) -> Option<PgType> {
     })
 }
 
-fn infer_statement(
-    stmt: &Statement,
-    scope: &ParamScope<'_>,
-    inferred: &mut [Option<PgType>],
-) -> Result<()> {
+fn infer_statement(stmt: &Statement, scope: &ParamScope<'_>, ctx: &mut InferCtx<'_>) -> Result<()> {
     match stmt {
         Statement::Query(query) => {
-            infer_query(query, scope, inferred)?;
+            infer_query(query, None, scope, ctx)?;
         }
         Statement::Explain { statement, .. } => {
-            infer_statement(statement, scope, inferred)?;
+            infer_statement(statement, scope, ctx)?;
         }
         _ => {}
     }
     Ok(())
 }
 
+fn infer_window_spec(
+    spec: &WindowSpec,
+    scope: &ParamScope<'_>,
+    ctx: &mut InferCtx<'_>,
+) -> Result<()> {
+    for expr in &spec.partition_by {
+        infer_expr(expr, None, scope, ctx)?;
+    }
+    for obe in &spec.order_by {
+        infer_expr(&obe.expr, None, scope, ctx)?;
+    }
+    if let Some(frame) = &spec.window_frame {
+        for bound in std::iter::once(&frame.start_bound).chain(frame.end_bound.as_ref()) {
+            match bound {
+                WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e)) => {
+                    infer_expr(e, None, scope, ctx)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 fn infer_query(
     query: &Query,
+    expected_cols: Option<&[Option<PgType>]>,
     outer: &ParamScope<'_>,
-    inferred: &mut [Option<PgType>],
+    ctx: &mut InferCtx<'_>,
 ) -> Result<Vec<(Option<String>, Option<PgType>)>> {
     let mut scope = outer.child();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
-            let cte_cols = infer_query(&cte.query, &scope, inferred)?;
-            let mut col_map = BTreeMap::new();
+            let cte_cols = infer_query(&cte.query, None, &scope, ctx)?;
+            let mut col_vec = Vec::new();
             for (idx, (alias_name, ty)) in cte_cols.into_iter().enumerate() {
                 let Some(ty) = ty else { continue };
                 let col_name = cte
@@ -366,65 +492,97 @@ fn infer_query(
                     .map(|c| c.name.value.to_ascii_lowercase())
                     .or(alias_name);
                 if let Some(name) = col_name {
-                    col_map.insert(name, ty);
+                    col_vec.push((name, ty));
                 }
             }
             scope
                 .ctes
-                .insert(cte.alias.name.value.to_ascii_lowercase(), col_map);
+                .insert(cte.alias.name.value.to_ascii_lowercase(), col_vec);
         }
     }
 
-    let out_cols = infer_set_expr(&query.body, &scope, inferred)?;
-
-    if let Some(order_by) = &query.order_by
-        && let OrderByKind::Expressions(exprs) = &order_by.kind
-    {
-        for obe in exprs {
-            infer_expr(&obe.expr, None, &scope, inferred)?;
+    let out_cols = match query.body.as_ref() {
+        SetExpr::Select(select) => {
+            infer_select(select, expected_cols, query.order_by.as_ref(), &scope, ctx)?
         }
-    }
+        _ => {
+            let cols = infer_set_expr(&query.body, expected_cols, &scope, ctx)?;
+            if let Some(order_by) = &query.order_by
+                && let OrderByKind::Expressions(exprs) = &order_by.kind
+            {
+                let mut ob_scope = scope.child();
+                let alias_cols: Vec<(String, PgType)> = cols
+                    .iter()
+                    .filter_map(|(n, t)| n.as_ref().zip(*t).map(|(n, t)| (n.clone(), t)))
+                    .collect();
+                if !alias_cols.is_empty() {
+                    ob_scope.add_relation("__order_aliases".into(), None, alias_cols);
+                }
+                for obe in exprs {
+                    infer_expr(&obe.expr, None, &ob_scope, ctx)?;
+                }
+            }
+            cols
+        }
+    };
+
     if let Some(limit_clause) = &query.limit_clause {
         match limit_clause {
             LimitClause::LimitOffset { limit, offset, .. } => {
                 if let Some(l) = limit {
-                    infer_expr(l, Some(PgType::Int8), &scope, inferred)?;
+                    infer_limit_expr(l, &scope, ctx)?;
                 }
                 if let Some(o) = offset {
-                    infer_expr(&o.value, Some(PgType::Int8), &scope, inferred)?;
+                    infer_limit_expr(&o.value, &scope, ctx)?;
                 }
             }
             LimitClause::OffsetCommaLimit { offset, limit } => {
-                infer_expr(offset, Some(PgType::Int8), &scope, inferred)?;
-                infer_expr(limit, Some(PgType::Int8), &scope, inferred)?;
+                infer_limit_expr(offset, &scope, ctx)?;
+                infer_limit_expr(limit, &scope, ctx)?;
             }
         }
     }
     Ok(out_cols)
 }
 
+fn infer_limit_expr(expr: &Expr, scope: &ParamScope<'_>, ctx: &mut InferCtx<'_>) -> Result<()> {
+    match expr {
+        Expr::Value(v) => {
+            if let Value::Placeholder(s) = &v.value
+                && let Some(idx) = parse_pg_placeholder(s)
+            {
+                record_inferred(ctx, idx, PgType::Int8, true)?;
+                return Ok(());
+            }
+        }
+        Expr::Nested(inner) => return infer_limit_expr(inner, scope, ctx),
+        _ => {}
+    }
+    infer_expr(expr, Some(PgType::Int8), scope, ctx)
+}
+
 fn infer_set_expr(
     body: &SetExpr,
+    expected_cols: Option<&[Option<PgType>]>,
     outer: &ParamScope<'_>,
-    inferred: &mut [Option<PgType>],
+    ctx: &mut InferCtx<'_>,
 ) -> Result<Vec<(Option<String>, Option<PgType>)>> {
     match body {
-        SetExpr::Select(select) => infer_select(select, outer, inferred),
-        SetExpr::Query(inner) => infer_query(inner, outer, inferred),
+        SetExpr::Select(select) => infer_select(select, expected_cols, None, outer, ctx),
+        SetExpr::Query(inner) => infer_query(inner, expected_cols, outer, ctx),
         SetExpr::SetOperation { left, right, .. } => {
-            let l_cols = infer_set_expr(left, outer, inferred)?;
-            let r_cols = infer_set_expr(right, outer, inferred)?;
-            let l_exprs = projected_exprs(left);
-            let r_exprs = projected_exprs(right);
-            for idx in 0..l_cols.len().min(r_cols.len()) {
-                let lt = l_cols[idx].1;
-                let rt = r_cols[idx].1;
-                if let (None, Some(ty), Some(le)) = (lt, rt, l_exprs.get(idx)) {
-                    infer_expr(le, Some(ty), outer, inferred)?;
-                } else if let (Some(ty), None, Some(re)) = (lt, rt, r_exprs.get(idx)) {
-                    infer_expr(re, Some(ty), outer, inferred)?;
-                }
-            }
+            let l_cols = infer_set_expr(left, expected_cols, outer, ctx)?;
+            let r_cols = infer_set_expr(right, expected_cols, outer, ctx)?;
+            let merged_expected: Vec<Option<PgType>> = (0..l_cols.len().max(r_cols.len()))
+                .map(|idx| {
+                    let lt = l_cols.get(idx).and_then(|c| c.1);
+                    let rt = r_cols.get(idx).and_then(|c| c.1);
+                    let exp = expected_cols.and_then(|e| e.get(idx).copied().flatten());
+                    lt.or(rt).or(exp)
+                })
+                .collect();
+            let _ = infer_set_expr(left, Some(&merged_expected), outer, ctx)?;
+            let _ = infer_set_expr(right, Some(&merged_expected), outer, ctx)?;
             Ok(l_cols
                 .into_iter()
                 .zip(r_cols)
@@ -432,12 +590,38 @@ fn infer_set_expr(
                 .collect())
         }
         SetExpr::Values(values) => {
+            let width = values
+                .rows
+                .iter()
+                .map(|r| r.content.len())
+                .max()
+                .unwrap_or(0);
+            let mut col_types: Vec<Option<PgType>> = vec![None; width];
+            for (col_idx, slot) in col_types.iter_mut().enumerate() {
+                let mut ty = expected_cols.and_then(|e| e.get(col_idx).copied().flatten());
+                if ty.is_none() {
+                    ty = values
+                        .rows
+                        .iter()
+                        .filter_map(|r| r.content.get(col_idx))
+                        .find_map(|e| strong_expr_type(e, outer, ctx));
+                }
+                if ty.is_none() {
+                    ty = values
+                        .rows
+                        .iter()
+                        .filter_map(|r| r.content.get(col_idx))
+                        .find_map(|e| expr_type(e, outer, ctx));
+                }
+                *slot = ty;
+            }
             for row in &values.rows {
-                for expr in &row.content {
-                    infer_expr(expr, None, outer, inferred)?;
+                for (col_idx, expr) in row.content.iter().enumerate() {
+                    let exp = col_types.get(col_idx).copied().flatten();
+                    infer_expr(expr, exp, outer, ctx)?;
                 }
             }
-            Ok(vec![])
+            Ok(col_types.into_iter().map(|t| (None, t)).collect())
         }
         _ => Ok(vec![]),
     }
@@ -461,32 +645,51 @@ fn projected_exprs(body: &SetExpr) -> Vec<&Expr> {
 
 fn bind_table_factor(
     factor: &TableFactor,
+    outer_scope: &ParamScope<'_>,
     scope: &mut ParamScope<'_>,
-    inferred: &mut [Option<PgType>],
+    ctx: &mut InferCtx<'_>,
 ) -> Result<()> {
     match factor {
         TableFactor::Table { name, alias, .. } => {
             if let Some(cols) = scope.lookup_table_cols(name) {
+                let parts: Vec<String> = name
+                    .0
+                    .iter()
+                    .filter_map(|p| match p {
+                        ObjectNamePart::Identifier(i) => Some(i.value.to_ascii_lowercase()),
+                        _ => None,
+                    })
+                    .collect();
+                let qualified = if alias.is_none() && parts.len() >= 2 {
+                    Some((
+                        parts[parts.len() - 2].clone(),
+                        parts[parts.len() - 1].clone(),
+                    ))
+                } else {
+                    None
+                };
                 let bind_name = alias
                     .as_ref()
                     .map(|a| a.name.value.to_ascii_lowercase())
-                    .or_else(|| {
-                        name.0.last().and_then(|p| match p {
-                            ObjectNamePart::Identifier(i) => Some(i.value.to_ascii_lowercase()),
-                            _ => None,
-                        })
-                    });
+                    .or_else(|| parts.last().cloned());
                 if let Some(key) = bind_name {
-                    scope.add_relation(key, cols);
+                    scope.add_relation(key, qualified, cols);
                 }
             }
         }
         TableFactor::Derived {
-            subquery, alias, ..
+            lateral,
+            subquery,
+            alias,
+            ..
         } => {
-            let cols_vec = infer_query(subquery, scope, inferred)?;
+            let cols_vec = if *lateral {
+                infer_query(subquery, None, scope, ctx)?
+            } else {
+                infer_query(subquery, None, outer_scope, ctx)?
+            };
             if let Some(a) = alias {
-                let mut col_map = BTreeMap::new();
+                let mut col_vec = Vec::new();
                 for (idx, (cname, ty)) in cols_vec.into_iter().enumerate() {
                     let Some(ty) = ty else { continue };
                     let key = a
@@ -495,16 +698,16 @@ fn bind_table_factor(
                         .map(|c| c.name.value.to_ascii_lowercase())
                         .or(cname);
                     if let Some(k) = key {
-                        col_map.insert(k, ty);
+                        col_vec.push((k, ty));
                     }
                 }
-                scope.add_relation(a.name.value.to_ascii_lowercase(), col_map);
+                scope.add_relation(a.name.value.to_ascii_lowercase(), None, col_vec);
             }
         }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
-            bind_table_with_joins(table_with_joins, scope, inferred)?;
+            bind_table_with_joins(table_with_joins, outer_scope, scope, ctx)?;
         }
         _ => {}
     }
@@ -513,12 +716,13 @@ fn bind_table_factor(
 
 fn bind_table_with_joins(
     twj: &TableWithJoins,
+    outer_scope: &ParamScope<'_>,
     scope: &mut ParamScope<'_>,
-    inferred: &mut [Option<PgType>],
+    ctx: &mut InferCtx<'_>,
 ) -> Result<()> {
-    bind_table_factor(&twj.relation, scope, inferred)?;
+    bind_table_factor(&twj.relation, outer_scope, scope, ctx)?;
     for join in &twj.joins {
-        bind_table_factor(&join.relation, scope, inferred)?;
+        bind_table_factor(&join.relation, outer_scope, scope, ctx)?;
     }
     Ok(())
 }
@@ -544,57 +748,151 @@ fn join_constraint(op: &JoinOperator) -> Option<&JoinConstraint> {
     }
 }
 
+fn infer_table_factor_join_constraints(
+    factor: &TableFactor,
+    scope: &ParamScope<'_>,
+    ctx: &mut InferCtx<'_>,
+) -> Result<()> {
+    if let TableFactor::NestedJoin {
+        table_with_joins, ..
+    } = factor
+    {
+        infer_table_with_joins_constraints(table_with_joins, scope, ctx)?;
+    }
+    Ok(())
+}
+
+fn infer_table_with_joins_constraints(
+    twj: &TableWithJoins,
+    scope: &ParamScope<'_>,
+    ctx: &mut InferCtx<'_>,
+) -> Result<()> {
+    infer_table_factor_join_constraints(&twj.relation, scope, ctx)?;
+    for join in &twj.joins {
+        infer_table_factor_join_constraints(&join.relation, scope, ctx)?;
+        if let Some(JoinConstraint::On(expr)) = join_constraint(&join.join_operator) {
+            infer_expr(expr, Some(PgType::Bool), scope, ctx)?;
+        }
+    }
+    Ok(())
+}
+
 fn infer_select(
     select: &Select,
+    expected_cols: Option<&[Option<PgType>]>,
+    order_by: Option<&OrderBy>,
     outer: &ParamScope<'_>,
-    inferred: &mut [Option<PgType>],
+    ctx: &mut InferCtx<'_>,
 ) -> Result<Vec<(Option<String>, Option<PgType>)>> {
     let mut scope = outer.child();
     for twj in &select.from {
-        bind_table_with_joins(twj, &mut scope, inferred)?;
+        bind_table_with_joins(twj, outer, &mut scope, ctx)?;
     }
     for twj in &select.from {
-        for join in &twj.joins {
-            if let Some(JoinConstraint::On(expr)) = join_constraint(&join.join_operator) {
-                infer_expr(expr, Some(PgType::Bool), &scope, inferred)?;
-            }
+        infer_table_with_joins_constraints(twj, &scope, ctx)?;
+    }
+    if let Some(Distinct::On(exprs)) = &select.distinct {
+        for expr in exprs {
+            infer_expr(expr, None, &scope, ctx)?;
+        }
+    }
+    for nw in &select.named_window {
+        match &nw.1 {
+            NamedWindowExpr::WindowSpec(spec) => infer_window_spec(spec, &scope, ctx)?,
+            NamedWindowExpr::NamedWindow(_) => {}
         }
     }
     if let Some(selection) = &select.selection {
-        infer_expr(selection, Some(PgType::Bool), &scope, inferred)?;
+        infer_expr(selection, Some(PgType::Bool), &scope, ctx)?;
     }
     if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
         for expr in exprs {
-            infer_expr(expr, None, &scope, inferred)?;
+            infer_expr(expr, None, &scope, ctx)?;
         }
     }
     if let Some(having) = &select.having {
-        infer_expr(having, Some(PgType::Bool), &scope, inferred)?;
+        infer_expr(having, Some(PgType::Bool), &scope, ctx)?;
     }
     if let Some(qualify) = &select.qualify {
-        infer_expr(qualify, Some(PgType::Bool), &scope, inferred)?;
+        infer_expr(qualify, Some(PgType::Bool), &scope, ctx)?;
     }
 
     let mut projected = Vec::new();
     for item in &select.projection {
+        let pos = projected.len();
+        let expected = expected_cols.and_then(|c| c.get(pos).copied().flatten());
         match item {
             SelectItem::UnnamedExpr(expr) => {
-                infer_expr(expr, None, &scope, inferred)?;
+                infer_expr(expr, expected, &scope, ctx)?;
                 let name = match expr {
                     Expr::Identifier(i) => Some(i.value.to_ascii_lowercase()),
                     Expr::CompoundIdentifier(p) => p.last().map(|i| i.value.to_ascii_lowercase()),
                     _ => None,
                 };
-                projected.push((name, expr_type(expr, &scope)));
+                projected.push((name, expr_type(expr, &scope, ctx)));
             }
             SelectItem::ExprWithAlias { expr, alias } => {
-                infer_expr(expr, None, &scope, inferred)?;
+                infer_expr(expr, expected, &scope, ctx)?;
                 projected.push((
                     Some(alias.value.to_ascii_lowercase()),
-                    expr_type(expr, &scope),
+                    expr_type(expr, &scope, ctx),
                 ));
             }
-            _ => {}
+            SelectItem::Wildcard(_) => {
+                for cols in &scope.from_order {
+                    for (cname, ty) in cols {
+                        projected.push((Some(cname.to_ascii_lowercase()), Some(*ty)));
+                    }
+                }
+            }
+            SelectItem::QualifiedWildcard(obj, _) => {
+                let parts: Vec<String> = match obj {
+                    SelectItemQualifiedWildcardKind::ObjectName(on) => {
+                        on.0.iter()
+                            .filter_map(|p| match p {
+                                ObjectNamePart::Identifier(i) => Some(i.value.to_ascii_lowercase()),
+                                _ => None,
+                            })
+                            .collect()
+                    }
+                    SelectItemQualifiedWildcardKind::Expr(_) => vec![],
+                };
+                let matched_cols = if parts.len() >= 2 {
+                    scope
+                        .qualified_relations
+                        .get(&(
+                            parts[parts.len() - 2].clone(),
+                            parts[parts.len() - 1].clone(),
+                        ))
+                        .or_else(|| parts.last().and_then(|k| scope.relations.get(k)))
+                } else {
+                    parts.first().and_then(|k| scope.relations.get(k))
+                };
+                if let Some(cols) = matched_cols {
+                    for (cname, ty) in cols {
+                        projected.push((Some(cname.to_ascii_lowercase()), Some(*ty)));
+                    }
+                }
+            }
+            SelectItem::ExprWithAliases { expr, .. } => {
+                infer_expr(expr, expected, &scope, ctx)?;
+            }
+        }
+    }
+
+    if let Some(order_by) = order_by
+        && let OrderByKind::Expressions(exprs) = &order_by.kind
+    {
+        let mut ob_scope = scope.child();
+        let alias_cols: Vec<(String, PgType)> = projected
+            .iter()
+            .filter_map(|(n, t)| n.as_ref().zip(*t).map(|(n, t)| (n.clone(), t)))
+            .collect();
+        if !alias_cols.is_empty() {
+            ob_scope.add_relation("__order_aliases".into(), None, alias_cols);
+        }
+        for obe in exprs {
+            infer_expr(&obe.expr, None, &ob_scope, ctx)?;
         }
     }
     Ok(projected)
@@ -603,32 +901,35 @@ fn infer_select(
 fn expr_type_inner(
     expr: &Expr,
     scope: &ParamScope<'_>,
+    ctx: &InferCtx<'_>,
     include_text_literal: bool,
 ) -> Option<PgType> {
     match expr {
         Expr::Identifier(i) => scope.resolve_unqualified(&i.value),
         Expr::CompoundIdentifier(parts) => {
             if parts.len() >= 2 {
-                scope
-                    .resolve_qualified(&parts[parts.len() - 2].value, &parts[parts.len() - 1].value)
+                scope.resolve_qualified_parts(parts)
             } else {
                 parts
                     .first()
                     .and_then(|i| scope.resolve_unqualified(&i.value))
             }
         }
-        Expr::Nested(inner) => expr_type_inner(inner, scope, include_text_literal),
+        Expr::Nested(inner) => expr_type_inner(inner, scope, ctx, include_text_literal),
         Expr::Cast { data_type, .. } => data_type_to_pg_type(data_type),
         Expr::TypedString(ts) => data_type_to_pg_type(&ts.data_type),
         Expr::Value(v) => match &v.value {
+            Value::Placeholder(s) => parse_pg_placeholder(s).and_then(|idx| ctx.known(idx)),
             Value::Boolean(_) => Some(PgType::Bool),
             Value::Number(s, _) => {
                 if s.contains('.') || s.contains('e') || s.contains('E') {
                     Some(PgType::Numeric)
                 } else if s.parse::<i32>().is_ok() {
                     Some(PgType::Int4)
-                } else {
+                } else if s.parse::<i64>().is_ok() {
                     Some(PgType::Int8)
+                } else {
+                    Some(PgType::Numeric)
                 }
             }
             Value::SingleQuotedString(_) if include_text_literal => Some(PgType::Text),
@@ -637,7 +938,7 @@ fn expr_type_inner(
         Expr::UnaryOp { op, expr } => match op {
             UnaryOperator::Not => Some(PgType::Bool),
             UnaryOperator::Plus | UnaryOperator::Minus => {
-                expr_type_inner(expr, scope, include_text_literal)
+                expr_type_inner(expr, scope, ctx, include_text_literal)
             }
             _ => None,
         },
@@ -662,10 +963,10 @@ fn expr_type_inner(
             | BinaryOperator::Multiply
             | BinaryOperator::Divide
             | BinaryOperator::Modulo => {
-                let lt = expr_type_inner(left, scope, include_text_literal);
-                let rt = expr_type_inner(right, scope, include_text_literal);
+                let lt = expr_type_inner(left, scope, ctx, include_text_literal);
+                let rt = expr_type_inner(right, scope, ctx, include_text_literal);
                 match (lt, rt) {
-                    (Some(a), Some(b)) => merge_pg_types(a, b).ok().or(Some(a)),
+                    (Some(a), Some(b)) => merge_pg_types(a, b, false).ok().or(Some(a)),
                     (a, b) => a.or(b),
                 }
             }
@@ -683,6 +984,7 @@ fn expr_type_inner(
         | Expr::IsNotDistinctFrom(_, _)
         | Expr::InList { .. }
         | Expr::InSubquery { .. }
+        | Expr::InUnnest { .. }
         | Expr::Between { .. }
         | Expr::Like { .. }
         | Expr::ILike { .. }
@@ -690,19 +992,29 @@ fn expr_type_inner(
         | Expr::AnyOp { .. }
         | Expr::AllOp { .. }
         | Expr::Exists { .. } => Some(PgType::Bool),
+        Expr::Position { .. } => Some(PgType::Int4),
+        Expr::Overlay { .. } => Some(PgType::Text),
+        Expr::Extract { .. } => Some(PgType::Numeric),
+        Expr::AtTimeZone { timestamp, .. } => {
+            match expr_type_inner(timestamp, scope, ctx, include_text_literal) {
+                Some(PgType::Timestamp) => Some(PgType::Timestamptz),
+                Some(PgType::Timestamptz) => Some(PgType::Timestamp),
+                other => other,
+            }
+        }
         Expr::Case {
             conditions,
             else_result,
             ..
         } => {
             for c in conditions {
-                if let Some(ty) = expr_type_inner(&c.result, scope, include_text_literal) {
+                if let Some(ty) = expr_type_inner(&c.result, scope, ctx, include_text_literal) {
                     return Some(ty);
                 }
             }
             else_result
                 .as_ref()
-                .and_then(|e| expr_type_inner(e, scope, include_text_literal))
+                .and_then(|e| expr_type_inner(e, scope, ctx, include_text_literal))
         }
         Expr::Function(f) => {
             let fname = f
@@ -726,11 +1038,12 @@ fn expr_type_inner(
                 "now" | "current_timestamp" => Some(PgType::Timestamptz),
                 "current_date" => Some(PgType::Date),
                 "avg" => Some(PgType::Numeric),
-                "coalesce" | "nullif" | "sum" | "min" | "max" => {
+                "coalesce" | "nullif" | "greatest" | "least" | "sum" | "min" | "max" => {
                     if let FunctionArguments::List(list) = &f.args {
                         for arg in &list.args {
                             if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg
-                                && let Some(ty) = expr_type_inner(e, scope, include_text_literal)
+                                && let Some(ty) =
+                                    expr_type_inner(e, scope, ctx, include_text_literal)
                             {
                                 return Some(ty);
                             }
@@ -745,19 +1058,38 @@ fn expr_type_inner(
             let elem_ty = arr
                 .elem
                 .iter()
-                .find_map(|e| expr_type_inner(e, scope, include_text_literal))?;
+                .find_map(|e| expr_type_inner(e, scope, ctx, include_text_literal))?;
             array_pg_type(elem_ty)
         }
         _ => None,
     }
 }
 
-fn expr_type(expr: &Expr, scope: &ParamScope<'_>) -> Option<PgType> {
-    expr_type_inner(expr, scope, false).or_else(|| expr_type_inner(expr, scope, true))
+fn expr_type(expr: &Expr, scope: &ParamScope<'_>, ctx: &InferCtx<'_>) -> Option<PgType> {
+    expr_type_inner(expr, scope, ctx, false).or_else(|| expr_type_inner(expr, scope, ctx, true))
 }
 
-fn strong_expr_type(expr: &Expr, scope: &ParamScope<'_>) -> Option<PgType> {
-    expr_type_inner(expr, scope, false)
+fn strong_expr_type(expr: &Expr, scope: &ParamScope<'_>, ctx: &InferCtx<'_>) -> Option<PgType> {
+    expr_type_inner(expr, scope, ctx, false)
+}
+
+fn array_elem_pg_type(arr_ty: PgType) -> Option<PgType> {
+    match arr_ty {
+        PgType::Catalog(1000) => Some(PgType::Bool),
+        PgType::Catalog(1001) => Some(PgType::Bytea),
+        PgType::Catalog(1005) => Some(PgType::Int2),
+        PgType::Catalog(1007) => Some(PgType::Int4),
+        PgType::Catalog(1016) => Some(PgType::Int8),
+        PgType::Catalog(1021) => Some(PgType::Float4),
+        PgType::Catalog(1022) => Some(PgType::Float8),
+        PgType::Catalog(1009) => Some(PgType::Text),
+        PgType::Catalog(1231) => Some(PgType::Numeric),
+        PgType::Catalog(1182) => Some(PgType::Date),
+        PgType::Catalog(1115) => Some(PgType::Timestamp),
+        PgType::Catalog(1185) => Some(PgType::Timestamptz),
+        PgType::Catalog(2951) => Some(PgType::Uuid),
+        _ => None,
+    }
 }
 
 fn array_pg_type(elem: PgType) -> Option<PgType> {
@@ -783,7 +1115,7 @@ fn infer_expr(
     expr: &Expr,
     expected: Option<PgType>,
     scope: &ParamScope<'_>,
-    inferred: &mut [Option<PgType>],
+    ctx: &mut InferCtx<'_>,
 ) -> Result<()> {
     match expr {
         Expr::Value(v) => {
@@ -791,40 +1123,38 @@ fn infer_expr(
                 && let Some(idx) = parse_pg_placeholder(s)
                 && let Some(ty) = expected
             {
-                record_inferred(inferred, idx, ty)?;
+                record_inferred(ctx, idx, ty, false)?;
             }
         }
-        Expr::Nested(inner) => infer_expr(inner, expected, scope, inferred)?,
+        Expr::Nested(inner) => infer_expr(inner, expected, scope, ctx)?,
         Expr::Cast {
             expr: inner,
             data_type,
             ..
         } => {
             let target = data_type_to_pg_type(data_type);
-            infer_expr(inner, target, scope, inferred)?;
+            infer_expr(inner, target, scope, ctx)?;
         }
         Expr::UnaryOp { op, expr: inner } => match op {
-            UnaryOperator::Not => infer_expr(inner, Some(PgType::Bool), scope, inferred)?,
-            UnaryOperator::Plus | UnaryOperator::Minus => {
-                infer_expr(inner, expected, scope, inferred)?
-            }
-            _ => infer_expr(inner, None, scope, inferred)?,
+            UnaryOperator::Not => infer_expr(inner, Some(PgType::Bool), scope, ctx)?,
+            UnaryOperator::Plus | UnaryOperator::Minus => infer_expr(inner, expected, scope, ctx)?,
+            _ => infer_expr(inner, None, scope, ctx)?,
         },
         Expr::BinaryOp { left, op, right } => match op {
             BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor => {
-                infer_expr(left, Some(PgType::Bool), scope, inferred)?;
-                infer_expr(right, Some(PgType::Bool), scope, inferred)?;
+                infer_expr(left, Some(PgType::Bool), scope, ctx)?;
+                infer_expr(right, Some(PgType::Bool), scope, ctx)?;
             }
             BinaryOperator::StringConcat => {
-                infer_expr(left, Some(PgType::Text), scope, inferred)?;
-                infer_expr(right, Some(PgType::Text), scope, inferred)?;
+                infer_expr(left, Some(PgType::Text), scope, ctx)?;
+                infer_expr(right, Some(PgType::Text), scope, ctx)?;
             }
             BinaryOperator::PGRegexMatch
             | BinaryOperator::PGRegexIMatch
             | BinaryOperator::PGRegexNotMatch
             | BinaryOperator::PGRegexNotIMatch => {
-                infer_expr(left, Some(PgType::Text), scope, inferred)?;
-                infer_expr(right, Some(PgType::Text), scope, inferred)?;
+                infer_expr(left, Some(PgType::Text), scope, ctx)?;
+                infer_expr(right, Some(PgType::Text), scope, ctx)?;
             }
             BinaryOperator::Eq
             | BinaryOperator::NotEq
@@ -833,18 +1163,19 @@ fn infer_expr(
             | BinaryOperator::Gt
             | BinaryOperator::GtEq
             | BinaryOperator::Spaceship => {
-                let lt = strong_expr_type(left, scope).or_else(|| expr_type(left, scope));
-                let rt = strong_expr_type(right, scope).or_else(|| expr_type(right, scope));
-                infer_expr(left, rt, scope, inferred)?;
-                infer_expr(right, lt, scope, inferred)?;
+                let lt = strong_expr_type(left, scope, ctx).or_else(|| expr_type(left, scope, ctx));
+                let rt =
+                    strong_expr_type(right, scope, ctx).or_else(|| expr_type(right, scope, ctx));
+                infer_expr(left, rt, scope, ctx)?;
+                infer_expr(right, lt, scope, ctx)?;
             }
             BinaryOperator::Plus
             | BinaryOperator::Minus
             | BinaryOperator::Multiply
             | BinaryOperator::Divide
             | BinaryOperator::Modulo => {
-                let lt = strong_expr_type(left, scope).or(expected);
-                let rt = strong_expr_type(right, scope).or(expected);
+                let lt = strong_expr_type(left, scope, ctx).or(expected);
+                let rt = strong_expr_type(right, scope, ctx).or(expected);
                 let target_left = rt.filter(|t| {
                     !matches!(
                         (op, t),
@@ -863,19 +1194,19 @@ fn infer_expr(
                         )
                     )
                 });
-                infer_expr(left, target_left, scope, inferred)?;
-                infer_expr(right, target_right, scope, inferred)?;
+                infer_expr(left, target_left, scope, ctx)?;
+                infer_expr(right, target_right, scope, ctx)?;
             }
             _ => {
-                infer_expr(left, None, scope, inferred)?;
-                infer_expr(right, None, scope, inferred)?;
+                infer_expr(left, None, scope, ctx)?;
+                infer_expr(right, None, scope, ctx)?;
             }
         },
         Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
-            let lt = strong_expr_type(left, scope).or_else(|| expr_type(left, scope));
-            let rt = strong_expr_type(right, scope).or_else(|| expr_type(right, scope));
-            infer_expr(left, rt, scope, inferred)?;
-            infer_expr(right, lt, scope, inferred)?;
+            let lt = strong_expr_type(left, scope, ctx).or_else(|| expr_type(left, scope, ctx));
+            let rt = strong_expr_type(right, scope, ctx).or_else(|| expr_type(right, scope, ctx));
+            infer_expr(left, rt, scope, ctx)?;
+            infer_expr(right, lt, scope, ctx)?;
         }
         Expr::Like {
             expr: target,
@@ -895,8 +1226,8 @@ fn infer_expr(
             escape_char,
             ..
         } => {
-            infer_expr(target, Some(PgType::Text), scope, inferred)?;
-            infer_expr(pattern, Some(PgType::Text), scope, inferred)?;
+            infer_expr(target, Some(PgType::Text), scope, ctx)?;
+            infer_expr(pattern, Some(PgType::Text), scope, ctx)?;
             if let Some(esc) = escape_char {
                 let _ = esc;
             }
@@ -907,26 +1238,26 @@ fn infer_expr(
             high,
             ..
         } => {
-            let common = strong_expr_type(target, scope)
-                .or_else(|| strong_expr_type(low, scope))
-                .or_else(|| strong_expr_type(high, scope))
-                .or_else(|| expr_type(target, scope))
-                .or_else(|| expr_type(low, scope))
-                .or_else(|| expr_type(high, scope));
-            infer_expr(target, common, scope, inferred)?;
-            infer_expr(low, common, scope, inferred)?;
-            infer_expr(high, common, scope, inferred)?;
+            let common = strong_expr_type(target, scope, ctx)
+                .or_else(|| strong_expr_type(low, scope, ctx))
+                .or_else(|| strong_expr_type(high, scope, ctx))
+                .or_else(|| expr_type(target, scope, ctx))
+                .or_else(|| expr_type(low, scope, ctx))
+                .or_else(|| expr_type(high, scope, ctx));
+            infer_expr(target, common, scope, ctx)?;
+            infer_expr(low, common, scope, ctx)?;
+            infer_expr(high, common, scope, ctx)?;
         }
         Expr::InList {
             expr: target, list, ..
         } => {
-            let common = strong_expr_type(target, scope)
-                .or_else(|| list.iter().find_map(|e| strong_expr_type(e, scope)))
-                .or_else(|| expr_type(target, scope))
-                .or_else(|| list.iter().find_map(|e| expr_type(e, scope)));
-            infer_expr(target, common, scope, inferred)?;
+            let common = strong_expr_type(target, scope, ctx)
+                .or_else(|| list.iter().find_map(|e| strong_expr_type(e, scope, ctx)))
+                .or_else(|| expr_type(target, scope, ctx))
+                .or_else(|| list.iter().find_map(|e| expr_type(e, scope, ctx)));
+            infer_expr(target, common, scope, ctx)?;
             for item in list {
-                infer_expr(item, common, scope, inferred)?;
+                infer_expr(item, common, scope, ctx)?;
             }
         }
         Expr::InSubquery {
@@ -934,51 +1265,100 @@ fn infer_expr(
             subquery,
             ..
         } => {
-            let cols = infer_query(subquery, scope, inferred)?;
+            let cols = infer_query(subquery, None, scope, ctx)?;
             let sub_ty = cols.first().and_then(|(_, t)| *t);
-            let target_ty = strong_expr_type(target, scope).or_else(|| expr_type(target, scope));
-            infer_expr(target, sub_ty, scope, inferred)?;
+            let target_ty =
+                strong_expr_type(target, scope, ctx).or_else(|| expr_type(target, scope, ctx));
+            infer_expr(target, sub_ty, scope, ctx)?;
             if let Some(tty) = target_ty
                 && let Some(first_proj) = projected_exprs(&subquery.body).first()
             {
-                infer_expr(first_proj, Some(tty), scope, inferred)?;
+                infer_expr(first_proj, Some(tty), scope, ctx)?;
             }
+        }
+        Expr::InUnnest {
+            expr: target,
+            array_expr,
+            ..
+        } => {
+            let lt = strong_expr_type(target, scope, ctx).or_else(|| expr_type(target, scope, ctx));
+            let arr_elem = strong_expr_type(array_expr, scope, ctx)
+                .or_else(|| expr_type(array_expr, scope, ctx))
+                .and_then(array_elem_pg_type);
+            infer_expr(target, arr_elem, scope, ctx)?;
+            infer_expr(array_expr, lt.and_then(array_pg_type), scope, ctx)?;
         }
         Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
             if let Expr::Array(arr) = right.as_ref() {
-                let common = strong_expr_type(left, scope)
-                    .or_else(|| arr.elem.iter().find_map(|e| strong_expr_type(e, scope)))
-                    .or_else(|| expr_type(left, scope))
-                    .or_else(|| arr.elem.iter().find_map(|e| expr_type(e, scope)));
-                infer_expr(left, common, scope, inferred)?;
+                let common = strong_expr_type(left, scope, ctx)
+                    .or_else(|| {
+                        arr.elem
+                            .iter()
+                            .find_map(|e| strong_expr_type(e, scope, ctx))
+                    })
+                    .or_else(|| expr_type(left, scope, ctx))
+                    .or_else(|| arr.elem.iter().find_map(|e| expr_type(e, scope, ctx)));
+                infer_expr(left, common, scope, ctx)?;
                 for elem in &arr.elem {
-                    infer_expr(elem, common, scope, inferred)?;
+                    infer_expr(elem, common, scope, ctx)?;
+                }
+            } else if let Expr::Subquery(subquery) = right.as_ref() {
+                let cols = infer_query(subquery, None, scope, ctx)?;
+                let sub_ty = cols.first().and_then(|(_, t)| *t);
+                let lt = strong_expr_type(left, scope, ctx).or_else(|| expr_type(left, scope, ctx));
+                infer_expr(left, sub_ty, scope, ctx)?;
+                if let Some(tty) = lt
+                    && let Some(first_proj) = projected_exprs(&subquery.body).first()
+                {
+                    infer_expr(first_proj, Some(tty), scope, ctx)?;
                 }
             } else {
-                let lt = strong_expr_type(left, scope).or_else(|| expr_type(left, scope));
+                let lt = strong_expr_type(left, scope, ctx).or_else(|| expr_type(left, scope, ctx));
                 let arr_ty = lt.and_then(array_pg_type);
-                infer_expr(left, None, scope, inferred)?;
-                infer_expr(right, arr_ty, scope, inferred)?;
+                let elem_ty = strong_expr_type(right, scope, ctx)
+                    .or_else(|| expr_type(right, scope, ctx))
+                    .and_then(array_elem_pg_type);
+                infer_expr(left, elem_ty, scope, ctx)?;
+                infer_expr(right, arr_ty, scope, ctx)?;
             }
         }
         Expr::Array(arr) => {
-            let elem_expected = expected.and_then(|t| match t {
-                PgType::Catalog(1000) => Some(PgType::Bool),
-                PgType::Catalog(1005) => Some(PgType::Int2),
-                PgType::Catalog(1007) => Some(PgType::Int4),
-                PgType::Catalog(1016) => Some(PgType::Int8),
-                PgType::Catalog(1021) => Some(PgType::Float4),
-                PgType::Catalog(1022) => Some(PgType::Float8),
-                PgType::Catalog(1009) => Some(PgType::Text),
-                PgType::Catalog(1231) => Some(PgType::Numeric),
-                PgType::Catalog(1182) => Some(PgType::Date),
-                PgType::Catalog(1115) => Some(PgType::Timestamp),
-                PgType::Catalog(1185) => Some(PgType::Timestamptz),
-                _ => None,
-            });
+            let elem_expected = expected.and_then(array_elem_pg_type);
             for elem in &arr.elem {
-                infer_expr(elem, elem_expected, scope, inferred)?;
+                infer_expr(elem, elem_expected, scope, ctx)?;
             }
+        }
+        Expr::Tuple(exprs) => {
+            for elem in exprs {
+                infer_expr(elem, None, scope, ctx)?;
+            }
+        }
+        Expr::AtTimeZone {
+            timestamp,
+            time_zone,
+        } => {
+            infer_expr(timestamp, expected, scope, ctx)?;
+            infer_expr(time_zone, Some(PgType::Text), scope, ctx)?;
+        }
+        Expr::Extract { expr: inner, .. } => {
+            infer_expr(inner, None, scope, ctx)?;
+        }
+        Expr::Overlay {
+            expr: target,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => {
+            infer_expr(target, Some(PgType::Text), scope, ctx)?;
+            infer_expr(overlay_what, Some(PgType::Text), scope, ctx)?;
+            infer_expr(overlay_from, Some(PgType::Int4), scope, ctx)?;
+            if let Some(for_expr) = overlay_for {
+                infer_expr(for_expr, Some(PgType::Int4), scope, ctx)?;
+            }
+        }
+        Expr::Position { expr: substr, r#in } => {
+            infer_expr(substr, Some(PgType::Text), scope, ctx)?;
+            infer_expr(r#in, Some(PgType::Text), scope, ctx)?;
         }
         Expr::IsTrue(inner)
         | Expr::IsNotTrue(inner)
@@ -986,10 +1366,10 @@ fn infer_expr(
         | Expr::IsNotFalse(inner)
         | Expr::IsUnknown(inner)
         | Expr::IsNotUnknown(inner) => {
-            infer_expr(inner, Some(PgType::Bool), scope, inferred)?;
+            infer_expr(inner, Some(PgType::Bool), scope, ctx)?;
         }
         Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
-            infer_expr(inner, None, scope, inferred)?;
+            infer_expr(inner, None, scope, ctx)?;
         }
         Expr::Case {
             operand,
@@ -997,14 +1377,19 @@ fn infer_expr(
             else_result,
             ..
         } => {
-            let op_ty = operand
-                .as_ref()
-                .and_then(|op| strong_expr_type(op, scope).or_else(|| expr_type(op, scope)));
+            let op_ty = operand.as_ref().and_then(|op| {
+                strong_expr_type(op, scope, ctx).or_else(|| expr_type(op, scope, ctx))
+            });
             if let Some(op) = operand {
                 let branch_ty = conditions
                     .iter()
-                    .find_map(|c| strong_expr_type(&c.condition, scope));
-                infer_expr(op, branch_ty, scope, inferred)?;
+                    .find_map(|c| strong_expr_type(&c.condition, scope, ctx))
+                    .or_else(|| {
+                        conditions
+                            .iter()
+                            .find_map(|c| expr_type(&c.condition, scope, ctx))
+                    });
+                infer_expr(op, branch_ty, scope, ctx)?;
             }
             for c in conditions {
                 let cond_expected = if operand.is_some() {
@@ -1012,24 +1397,30 @@ fn infer_expr(
                 } else {
                     Some(PgType::Bool)
                 };
-                infer_expr(&c.condition, cond_expected, scope, inferred)?;
+                infer_expr(&c.condition, cond_expected, scope, ctx)?;
             }
             let res_ty = expected
                 .or_else(|| {
                     conditions
                         .iter()
-                        .find_map(|c| strong_expr_type(&c.result, scope))
+                        .find_map(|c| strong_expr_type(&c.result, scope, ctx))
                 })
                 .or_else(|| {
                     else_result
                         .as_ref()
-                        .and_then(|e| strong_expr_type(e, scope))
-                });
+                        .and_then(|e| strong_expr_type(e, scope, ctx))
+                })
+                .or_else(|| {
+                    conditions
+                        .iter()
+                        .find_map(|c| expr_type(&c.result, scope, ctx))
+                })
+                .or_else(|| else_result.as_ref().and_then(|e| expr_type(e, scope, ctx)));
             for c in conditions {
-                infer_expr(&c.result, res_ty, scope, inferred)?;
+                infer_expr(&c.result, res_ty, scope, ctx)?;
             }
             if let Some(else_e) = else_result {
-                infer_expr(else_e, res_ty, scope, inferred)?;
+                infer_expr(else_e, res_ty, scope, ctx)?;
             }
         }
         Expr::Function(f) => {
@@ -1047,30 +1438,37 @@ fn infer_expr(
                     .args
                     .iter()
                     .map(|a| match a {
-                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                        | FunctionArg::Named {
+                            arg: FunctionArgExpr::Expr(e),
+                            ..
+                        } => Some(e),
                         _ => None,
                     })
                     .collect();
                 match fname.as_str() {
-                    "coalesce" | "nullif" => {
+                    "coalesce" | "nullif" | "greatest" | "least" => {
                         let common = expected
                             .or_else(|| {
                                 arg_exprs
                                     .iter()
                                     .flatten()
-                                    .find_map(|e| strong_expr_type(e, scope))
+                                    .find_map(|e| strong_expr_type(e, scope, ctx))
                             })
                             .or_else(|| {
-                                arg_exprs.iter().flatten().find_map(|e| expr_type(e, scope))
+                                arg_exprs
+                                    .iter()
+                                    .flatten()
+                                    .find_map(|e| expr_type(e, scope, ctx))
                             });
                         for e in arg_exprs.into_iter().flatten() {
-                            infer_expr(e, common, scope, inferred)?;
+                            infer_expr(e, common, scope, ctx)?;
                         }
                     }
                     "lower" | "upper" | "btrim" | "ltrim" | "rtrim" | "trim" | "length"
                     | "char_length" | "character_length" | "octet_length" | "strpos"
                     | "replace" | "split_part" | "concat" | "concat_ws" | "regexp_replace"
-                    | "regexp_match" => {
+                    | "regexp_match" | "regexp_matches" => {
                         for (idx, e) in arg_exprs.into_iter().enumerate() {
                             if let Some(expr) = e {
                                 let exp = if fname == "split_part" && idx == 2 {
@@ -1078,7 +1476,7 @@ fn infer_expr(
                                 } else {
                                     Some(PgType::Text)
                                 };
-                                infer_expr(expr, exp, scope, inferred)?;
+                                infer_expr(expr, exp, scope, ctx)?;
                             }
                         }
                     }
@@ -1090,7 +1488,7 @@ fn infer_expr(
                                 } else {
                                     Some(PgType::Int4)
                                 };
-                                infer_expr(expr, exp, scope, inferred)?;
+                                infer_expr(expr, exp, scope, ctx)?;
                             }
                         }
                     }
@@ -1098,21 +1496,43 @@ fn infer_expr(
                         for (idx, e) in arg_exprs.into_iter().enumerate() {
                             if let Some(expr) = e {
                                 let exp = if idx == 1 { Some(PgType::Text) } else { None };
-                                infer_expr(expr, exp, scope, inferred)?;
+                                infer_expr(expr, exp, scope, ctx)?;
                             }
                         }
                     }
                     "sum" | "avg" | "min" | "max" => {
                         for e in arg_exprs.into_iter().flatten() {
-                            infer_expr(e, expected, scope, inferred)?;
+                            infer_expr(e, expected, scope, ctx)?;
                         }
                     }
                     _ => {
                         for e in arg_exprs.into_iter().flatten() {
-                            infer_expr(e, None, scope, inferred)?;
+                            infer_expr(e, None, scope, ctx)?;
                         }
                     }
                 }
+                for clause in &list.clauses {
+                    match clause {
+                        FunctionArgumentClause::OrderBy(exprs) => {
+                            for obe in exprs {
+                                infer_expr(&obe.expr, None, scope, ctx)?;
+                            }
+                        }
+                        FunctionArgumentClause::Limit(e) => {
+                            infer_limit_expr(e, scope, ctx)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(filter) = &f.filter {
+                infer_expr(filter, Some(PgType::Bool), scope, ctx)?;
+            }
+            for obe in &f.within_group {
+                infer_expr(&obe.expr, None, scope, ctx)?;
+            }
+            if let Some(WindowType::WindowSpec(spec)) = &f.over {
+                infer_window_spec(spec, scope, ctx)?;
             }
         }
         Expr::Substring {
@@ -1121,12 +1541,12 @@ fn infer_expr(
             substring_for,
             ..
         } => {
-            infer_expr(target, Some(PgType::Text), scope, inferred)?;
+            infer_expr(target, Some(PgType::Text), scope, ctx)?;
             if let Some(from) = substring_from {
-                infer_expr(from, Some(PgType::Int4), scope, inferred)?;
+                infer_expr(from, Some(PgType::Int4), scope, ctx)?;
             }
             if let Some(for_len) = substring_for {
-                infer_expr(for_len, Some(PgType::Int4), scope, inferred)?;
+                infer_expr(for_len, Some(PgType::Int4), scope, ctx)?;
             }
         }
         Expr::Trim {
@@ -1135,26 +1555,26 @@ fn infer_expr(
             trim_characters,
             ..
         } => {
-            infer_expr(target, Some(PgType::Text), scope, inferred)?;
+            infer_expr(target, Some(PgType::Text), scope, ctx)?;
             if let Some(what) = trim_what {
-                infer_expr(what, Some(PgType::Text), scope, inferred)?;
+                infer_expr(what, Some(PgType::Text), scope, ctx)?;
             }
             if let Some(chars) = trim_characters {
                 for ch in chars {
-                    infer_expr(ch, Some(PgType::Text), scope, inferred)?;
+                    infer_expr(ch, Some(PgType::Text), scope, ctx)?;
                 }
             }
         }
         Expr::Subquery(subquery) => {
-            let _ = infer_query(subquery, scope, inferred)?;
+            let _ = infer_query(subquery, None, scope, ctx)?;
             if let Some(exp) = expected
                 && let Some(first_proj) = projected_exprs(&subquery.body).first()
             {
-                infer_expr(first_proj, Some(exp), scope, inferred)?;
+                infer_expr(first_proj, Some(exp), scope, ctx)?;
             }
         }
         Expr::Exists { subquery, .. } => {
-            let _ = infer_query(subquery, scope, inferred)?;
+            let _ = infer_query(subquery, None, scope, ctx)?;
         }
         _ => {}
     }
@@ -1164,7 +1584,34 @@ fn infer_expr(
 /// Infer only explicit casts. Context-sensitive inference is refused rather than guessing an OID.
 pub fn parameter_hints(sql: &str) -> Result<Vec<Option<String>>> {
     struct Hints {
-        types: Vec<Option<String>>,
+        types: Vec<Option<DataType>>,
+    }
+    fn merge_explicit_cast(prev: &DataType, next: &DataType) -> Option<DataType> {
+        let p_pg = data_type_to_pg_type(prev);
+        let n_pg = data_type_to_pg_type(next);
+        if let (Some(pt), Some(nt)) = (p_pg, n_pg) {
+            if pt != nt {
+                return None;
+            }
+            if pt == PgType::Numeric {
+                let prev_bare = is_bare_numeric_data_type(prev);
+                let next_bare = is_bare_numeric_data_type(next);
+                return match (prev_bare, next_bare) {
+                    (true, true) => Some(prev.clone()),
+                    (true, false) => Some(next.clone()),
+                    (false, true) => Some(prev.clone()),
+                    (false, false) => {
+                        let pn = prev.to_string().to_ascii_lowercase().replace(' ', "");
+                        let nn = next.to_string().to_ascii_lowercase().replace(' ', "");
+                        (pn == nn).then(|| prev.clone())
+                    }
+                };
+            }
+            return Some(prev.clone());
+        }
+        let pn = prev.to_string().to_ascii_lowercase().replace(' ', "");
+        let nn = next.to_string().to_ascii_lowercase().replace(' ', "");
+        (pn == nn).then(|| prev.clone())
     }
     impl Visitor for Hints {
         type Break = EngineError;
@@ -1194,7 +1641,18 @@ pub fn parameter_hints(sql: &str) -> Result<Vec<Option<String>>> {
                     .filter(|n| *n > 0 && *n <= 1024)
             {
                 self.types.resize(self.types.len().max(n), None);
-                self.types[n - 1].get_or_insert_with(|| data_type.to_string());
+                match &self.types[n - 1] {
+                    None => self.types[n - 1] = Some(data_type.clone()),
+                    Some(prev) => match merge_explicit_cast(prev, data_type) {
+                        Some(merged) => self.types[n - 1] = Some(merged),
+                        None => {
+                            return ControlFlow::Break(EngineError::new(
+                                "42P18",
+                                "parameter type cannot be determined due to conflicting explicit casts",
+                            ));
+                        }
+                    },
+                }
             }
             ControlFlow::Continue(())
         }
@@ -1214,7 +1672,11 @@ pub fn parameter_hints(sql: &str) -> Result<Vec<Option<String>>> {
             return Err(e);
         }
     }
-    Ok(hints.types)
+    Ok(hints
+        .types
+        .into_iter()
+        .map(|dt| dt.map(|d| d.to_string()))
+        .collect())
 }
 
 fn parse_cast_data_type(t: &str) -> Result<DataType> {

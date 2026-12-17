@@ -28,6 +28,7 @@ pub(super) fn run(
     registry: &DataSourceRegistry,
     output: WorkerOutput<'_>,
     metrics: &EngineMetrics,
+    pg_adapter_loaded: bool,
 ) -> Result<()> {
     if r.cancel.is_cancelled() {
         return Err(EngineError::new(
@@ -112,13 +113,6 @@ pub(super) fn run(
         );
     }
     let overrides = r.metadata.as_ref().map(|m| m.columns.as_slice());
-    let pg_adapter_loaded: bool = conn
-        .query_row(
-            "SELECT count(*) > 0 FROM duckdb_functions() WHERE function_name = 'pg_div'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(false);
     let typed_sql = if r.kind == StatementKind::Query && r.metadata.is_none() {
         crate::pg_typing::prepare_query_sql(conn, &r.sql, pg_adapter_loaded)?
     } else {
@@ -303,7 +297,7 @@ pub(super) fn run(
                             .map(|(a, t)| {
                                 let value = cell(a.as_ref(), row)
                                     .and_then(|c| crate::codec::coerce(c, *t))?;
-                                Ok(if *t == PgType::Catalog(2205) {
+                                let value = if *t == PgType::Catalog(2205) {
                                     if let Cell::Oid(oid) = value {
                                         match regclass_names.get(&oid) {
                                             Some(name) => Cell::NamedOid {
@@ -317,7 +311,8 @@ pub(super) fn run(
                                     }
                                 } else {
                                     value
-                                })
+                                };
+                                Ok(apply_explain_redactions(value, r))
                             })
                             .collect::<Result<Vec<_>>>()?,
                     );
@@ -423,4 +418,19 @@ pub(super) fn send_chunk(
             }
         }
     }
+}
+
+fn apply_explain_redactions(value: Cell, r: &ExecuteRequest) -> Cell {
+    if r.command == "EXPLAIN"
+        && !r.explain_redactions.is_empty()
+        && let Cell::Text(mut text) = value
+    {
+        for (from, to) in &r.explain_redactions {
+            if !from.is_empty() {
+                text = text.replace(from, to);
+            }
+        }
+        return Cell::Text(text);
+    }
+    value
 }

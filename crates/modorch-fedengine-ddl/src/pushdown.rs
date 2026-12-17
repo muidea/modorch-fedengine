@@ -84,10 +84,20 @@ pub fn rewrite_with_timezone(
     {
         if explain_wrapper {
             let mut parsed = Analyzer::parse(&rewritten)?;
-            if let Some(Statement::Query(rewritten_query)) = parsed.pop() {
-                *query = *rewritten_query;
-                return Ok(statements.remove(0).to_string());
+            let Some(Statement::Query(rewritten_query)) = parsed.pop() else {
+                return Err(EngineError::new(
+                    "XX000",
+                    "failed to rewrap EXPLAIN query after pushdown",
+                ));
+            };
+            if !parsed.is_empty() {
+                return Err(EngineError::new(
+                    "XX000",
+                    "failed to rewrap EXPLAIN query after pushdown",
+                ));
             }
+            *query = *rewritten_query;
+            return Ok(statements.remove(0).to_string());
         }
         return Ok(rewritten);
     }
@@ -291,8 +301,8 @@ fn try_single_source_pushdown(
         if !mysql_family_remote_compatible(query) {
             return Ok(None);
         }
-        if source.kind == DataSourceKind::Starrocks {
-            rewrite_starrocks_query(query)?;
+        if source.kind == DataSourceKind::Starrocks && !rewrite_starrocks_query(query)? {
+            return Ok(None);
         }
     }
     let SetExpr::Select(select) = query.body.as_mut() else {
@@ -383,15 +393,48 @@ fn collect_single_source_info(
 }
 
 fn mysql_family_remote_compatible(query: &Query) -> bool {
+    fn wildcard_options_modified(opts: &WildcardAdditionalOptions) -> bool {
+        opts.opt_ilike.is_some()
+            || opts.opt_exclude.is_some()
+            || opts.opt_except.is_some()
+            || opts.opt_replace.is_some()
+            || opts.opt_rename.is_some()
+    }
+    fn join_operator_allowed(op: &JoinOperator) -> bool {
+        matches!(
+            op,
+            JoinOperator::Join(JoinConstraint::On(_) | JoinConstraint::Using(_))
+                | JoinOperator::Inner(JoinConstraint::On(_) | JoinConstraint::Using(_))
+                | JoinOperator::Left(JoinConstraint::On(_) | JoinConstraint::Using(_))
+                | JoinOperator::LeftOuter(JoinConstraint::On(_) | JoinConstraint::Using(_))
+                | JoinOperator::Right(JoinConstraint::On(_) | JoinConstraint::Using(_))
+                | JoinOperator::RightOuter(JoinConstraint::On(_) | JoinConstraint::Using(_))
+        )
+    }
     struct Checker {
         ok: bool,
     }
     impl Visitor for Checker {
         type Break = ();
         fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            let offset_without_limit = matches!(
+                &q.limit_clause,
+                Some(LimitClause::LimitOffset {
+                    limit: None,
+                    offset: Some(_),
+                    ..
+                })
+            );
             if q.with.as_ref().is_some_and(|w| w.recursive)
                 || q.order_by.is_some()
-                || matches!(q.body.as_ref(), SetExpr::SetOperation { .. })
+                || q.fetch.is_some()
+                || offset_without_limit
+                || !q.locks.is_empty()
+                || q.for_clause.is_some()
+                || q.settings.is_some()
+                || q.format_clause.is_some()
+                || !q.pipe_operators.is_empty()
+                || !matches!(q.body.as_ref(), SetExpr::Select(_) | SetExpr::Query(_))
             {
                 self.ok = false;
                 return ControlFlow::Break(());
@@ -399,24 +442,42 @@ fn mysql_family_remote_compatible(query: &Query) -> bool {
             ControlFlow::Continue(())
         }
         fn pre_visit_select(&mut self, s: &Select) -> ControlFlow<()> {
-            if matches!(s.distinct, Some(Distinct::On(_))) || !s.named_window.is_empty() {
-                self.ok = false;
-                return ControlFlow::Break(());
-            }
-            if let GroupByExpr::Expressions(_, modifiers) = &s.group_by
-                && !modifiers.is_empty()
+            if matches!(s.distinct, Some(Distinct::On(_)))
+                || s.into.is_some()
+                || !s.named_window.is_empty()
+                || s.qualify.is_some()
+                || !s.lateral_views.is_empty()
+                || s.top.is_some()
+                || !s.sort_by.is_empty()
             {
                 self.ok = false;
                 return ControlFlow::Break(());
             }
+            match &s.group_by {
+                GroupByExpr::All(_) => {
+                    self.ok = false;
+                    return ControlFlow::Break(());
+                }
+                GroupByExpr::Expressions(_, modifiers) if !modifiers.is_empty() => {
+                    self.ok = false;
+                    return ControlFlow::Break(());
+                }
+                _ => {}
+            }
+            for item in &s.projection {
+                match item {
+                    SelectItem::Wildcard(opts) | SelectItem::QualifiedWildcard(_, opts)
+                        if wildcard_options_modified(opts) =>
+                    {
+                        self.ok = false;
+                        return ControlFlow::Break(());
+                    }
+                    _ => {}
+                }
+            }
             for twj in &s.from {
                 for join in &twj.joins {
-                    if matches!(
-                        join.join_operator,
-                        JoinOperator::FullOuter(_)
-                            | JoinOperator::CrossJoin(_)
-                            | JoinOperator::StraightJoin(_)
-                    ) {
+                    if !join_operator_allowed(&join.join_operator) {
                         self.ok = false;
                         return ControlFlow::Break(());
                     }
@@ -426,56 +487,60 @@ fn mysql_family_remote_compatible(query: &Query) -> bool {
         }
         fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
             match factor {
-                TableFactor::Derived { lateral: true, .. }
-                | TableFactor::Function { .. }
-                | TableFactor::Table { args: Some(_), .. }
-                | TableFactor::UNNEST { .. } => {
-                    self.ok = false;
-                    return ControlFlow::Break(());
-                }
+                TableFactor::Table {
+                    args: None,
+                    version: None,
+                    partitions,
+                    ..
+                } if partitions.is_empty() => {}
+                TableFactor::Derived { lateral: false, .. } => {}
                 TableFactor::NestedJoin {
                     table_with_joins, ..
                 } => {
                     for join in &table_with_joins.joins {
-                        if matches!(
-                            join.join_operator,
-                            JoinOperator::FullOuter(_)
-                                | JoinOperator::CrossJoin(_)
-                                | JoinOperator::StraightJoin(_)
-                        ) {
+                        if !join_operator_allowed(&join.join_operator) {
                             self.ok = false;
                             return ControlFlow::Break(());
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    self.ok = false;
+                    return ControlFlow::Break(());
+                }
             }
             ControlFlow::Continue(())
         }
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             match expr {
-                Expr::Cast { .. }
-                | Expr::IsTrue(_)
-                | Expr::IsFalse(_)
-                | Expr::IsUnknown(_)
-                | Expr::IsNotTrue(_)
-                | Expr::IsNotFalse(_)
-                | Expr::IsNotUnknown(_)
-                | Expr::IsDistinctFrom(_, _)
-                | Expr::IsNotDistinctFrom(_, _)
-                | Expr::ILike { .. }
-                | Expr::AnyOp { .. }
-                | Expr::AllOp { .. }
-                | Expr::Subquery(_)
-                | Expr::InSubquery { .. }
-                | Expr::InUnnest { .. }
-                | Expr::Array(_)
-                | Expr::Tuple(_)
-                | Expr::GroupingSets(_)
-                | Expr::Cube(_)
-                | Expr::Rollup(_) => {
-                    self.ok = false;
-                    return ControlFlow::Break(());
+                Expr::Identifier(_)
+                | Expr::CompoundIdentifier(_)
+                | Expr::Nested(_)
+                | Expr::IsNull(_)
+                | Expr::IsNotNull(_)
+                | Expr::InList { .. }
+                | Expr::Between { .. }
+                | Expr::Case { .. }
+                | Expr::Exists { .. } => {}
+                Expr::Value(v) => {
+                    let ok_val = match &v.value {
+                        Value::Number(_, _) | Value::Boolean(_) | Value::Null => true,
+                        Value::SingleQuotedString(s) => !s.contains('\\'),
+                        _ => false,
+                    };
+                    if !ok_val {
+                        self.ok = false;
+                        return ControlFlow::Break(());
+                    }
+                }
+                Expr::UnaryOp { op, .. } => {
+                    if !matches!(
+                        op,
+                        UnaryOperator::Not | UnaryOperator::Plus | UnaryOperator::Minus
+                    ) {
+                        self.ok = false;
+                        return ControlFlow::Break(());
+                    }
                 }
                 Expr::BinaryOp { op, .. } => {
                     if !matches!(
@@ -525,7 +590,10 @@ fn mysql_family_remote_compatible(query: &Query) -> bool {
                         return ControlFlow::Break(());
                     }
                 }
-                _ => {}
+                _ => {
+                    self.ok = false;
+                    return ControlFlow::Break(());
+                }
             }
             ControlFlow::Continue(())
         }
@@ -535,18 +603,44 @@ fn mysql_family_remote_compatible(query: &Query) -> bool {
     checker.ok
 }
 
-fn rewrite_starrocks_query(query: &mut Query) -> Result<()> {
-    if let SetExpr::Select(select) = query.body.as_mut() {
-        for twj in &mut select.from {
-            rewrite_starrocks_joins(twj)?;
+fn rewrite_starrocks_query(query: &mut Query) -> Result<bool> {
+    struct StarRocksJoinRewriter {
+        ok: bool,
+    }
+    impl VisitorMut for StarRocksJoinRewriter {
+        type Break = ();
+        fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+            for twj in &mut select.from {
+                if !rewrite_starrocks_joins(twj) {
+                    self.ok = false;
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
         }
     }
-    Ok(())
+    let mut visitor = StarRocksJoinRewriter { ok: true };
+    let _ = VisitMut::visit(query, &mut visitor);
+    Ok(visitor.ok)
 }
 
-fn rewrite_starrocks_joins(twj: &mut TableWithJoins) -> Result<()> {
+fn rewrite_starrocks_joins(twj: &mut TableWithJoins) -> bool {
+    if let TableFactor::NestedJoin {
+        table_with_joins, ..
+    } = &mut twj.relation
+        && !rewrite_starrocks_joins(table_with_joins)
+    {
+        return false;
+    }
     let mut left_ref = factor_qualifier(&twj.relation);
     for join in &mut twj.joins {
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = &mut join.relation
+            && !rewrite_starrocks_joins(table_with_joins)
+        {
+            return false;
+        }
         let right_ref = factor_qualifier(&join.relation);
         let using_cols = match &join.join_operator {
             JoinOperator::Join(JoinConstraint::Using(cols))
@@ -558,12 +652,18 @@ fn rewrite_starrocks_joins(twj: &mut TableWithJoins) -> Result<()> {
             | JoinOperator::FullOuter(JoinConstraint::Using(cols)) => Some(cols.clone()),
             _ => None,
         };
-        if let Some(cols) = using_cols
-            && let (Some(l), Some(r)) = (&left_ref, &right_ref)
-        {
+        if let Some(cols) = using_cols {
+            let (Some(l), Some(r)) = (&left_ref, &right_ref) else {
+                return false;
+            };
             let mut predicate: Option<Expr> = None;
             for col in cols {
-                let col_name = col.to_string();
+                let Some(col_name) = col.0.last().and_then(|p| match p {
+                    ObjectNamePart::Identifier(i) => Some(i.value.clone()),
+                    _ => None,
+                }) else {
+                    return false;
+                };
                 let eq = Expr::BinaryOp {
                     left: Box::new(Expr::CompoundIdentifier(vec![
                         Ident::new(l),
@@ -584,23 +684,24 @@ fn rewrite_starrocks_joins(twj: &mut TableWithJoins) -> Result<()> {
                     },
                 });
             }
-            if let Some(on_expr) = predicate {
-                let constraint = JoinConstraint::On(on_expr);
-                join.join_operator = match &join.join_operator {
-                    JoinOperator::Join(_) => JoinOperator::Join(constraint),
-                    JoinOperator::Inner(_) => JoinOperator::Inner(constraint),
-                    JoinOperator::Left(_) => JoinOperator::Left(constraint),
-                    JoinOperator::LeftOuter(_) => JoinOperator::LeftOuter(constraint),
-                    JoinOperator::Right(_) => JoinOperator::Right(constraint),
-                    JoinOperator::RightOuter(_) => JoinOperator::RightOuter(constraint),
-                    JoinOperator::FullOuter(_) => JoinOperator::FullOuter(constraint),
-                    other => other.clone(),
-                };
-            }
+            let Some(on_expr) = predicate else {
+                return false;
+            };
+            let constraint = JoinConstraint::On(on_expr);
+            join.join_operator = match &join.join_operator {
+                JoinOperator::Join(_) => JoinOperator::Join(constraint),
+                JoinOperator::Inner(_) => JoinOperator::Inner(constraint),
+                JoinOperator::Left(_) => JoinOperator::Left(constraint),
+                JoinOperator::LeftOuter(_) => JoinOperator::LeftOuter(constraint),
+                JoinOperator::Right(_) => JoinOperator::Right(constraint),
+                JoinOperator::RightOuter(_) => JoinOperator::RightOuter(constraint),
+                JoinOperator::FullOuter(_) => JoinOperator::FullOuter(constraint),
+                other => other.clone(),
+            };
         }
         left_ref = right_ref.or(left_ref);
     }
-    Ok(())
+    true
 }
 
 fn factor_qualifier(factor: &TableFactor) -> Option<String> {
@@ -754,8 +855,21 @@ fn strip_catalog_prefix(query: &mut Query, catalog: &str, quote_idents: bool) {
                 }
                 if let SetExpr::Select(select) = q.body.as_mut() {
                     for item in &mut select.projection {
-                        if let SelectItem::ExprWithAlias { alias, .. } = item {
-                            alias.quote_style = Some('"');
+                        match item {
+                            SelectItem::ExprWithAlias { alias, .. } => {
+                                alias.quote_style = Some('"');
+                            }
+                            SelectItem::QualifiedWildcard(
+                                SelectItemQualifiedWildcardKind::ObjectName(name),
+                                _,
+                            ) => {
+                                for part in &mut name.0 {
+                                    if let ObjectNamePart::Identifier(i) = part {
+                                        i.quote_style = Some('"');
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -763,6 +877,46 @@ fn strip_catalog_prefix(query: &mut Query, catalog: &str, quote_idents: bool) {
             }
         }
         let _ = VisitMut::visit(query, &mut Quoter);
+        struct WildcardCatalogStripper<'a> {
+            catalog: &'a str,
+            quote_idents: bool,
+        }
+        impl VisitorMut for WildcardCatalogStripper<'_> {
+            type Break = ();
+            fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+                if let SetExpr::Select(select) = q.body.as_mut() {
+                    for item in &mut select.projection {
+                        if let SelectItem::QualifiedWildcard(
+                            SelectItemQualifiedWildcardKind::ObjectName(name),
+                            _,
+                        ) = item
+                        {
+                            if name.0.len() == 3
+                                && let Some(ObjectNamePart::Identifier(first)) = name.0.first()
+                                && first.value.eq_ignore_ascii_case(self.catalog)
+                            {
+                                name.0.remove(0);
+                            }
+                            if self.quote_idents {
+                                for part in &mut name.0 {
+                                    if let ObjectNamePart::Identifier(i) = part {
+                                        i.quote_style = Some('"');
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let _ = VisitMut::visit(
+            query,
+            &mut WildcardCatalogStripper {
+                catalog,
+                quote_idents,
+            },
+        );
     }
     let _ = visit_expressions_mut(query, |expr| {
         match expr {

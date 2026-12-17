@@ -69,12 +69,14 @@ fn is_bare_numeric_cast(expr: &Expr, ty: &DataType) -> bool {
         return false;
     }
     match ty {
-        DataType::Numeric(ExactNumberInfo::None) | DataType::Decimal(ExactNumberInfo::None) => true,
+        DataType::Numeric(ExactNumberInfo::None)
+        | DataType::Decimal(ExactNumberInfo::None)
+        | DataType::Dec(ExactNumberInfo::None) => true,
         DataType::Custom(name, mods) if mods.is_empty() => {
             let lower = name.to_string().to_ascii_lowercase();
             matches!(
                 lower.as_str(),
-                "numeric" | "decimal" | "pg_catalog.numeric" | "pg_catalog.decimal"
+                "numeric" | "decimal" | "dec" | "pg_catalog.numeric" | "pg_catalog.decimal"
             )
         }
         _ => false,
@@ -98,7 +100,6 @@ fn ast_contains_bare_numeric_cast(query: &Query) -> bool {
 
 fn ast_contains_set_op(query: &Query) -> bool {
     let mut found = false;
-    let _ = visit_statements(query, |_| ControlFlow::<()>::Continue(()));
     fn walk_q(q: &Query, found: &mut bool) {
         if *found {
             return;
@@ -109,6 +110,21 @@ fn ast_contains_set_op(query: &Query) -> bool {
             }
         }
         walk_se(&q.body, found);
+        if let Some(order_by) = &q.order_by {
+            let _ = visit_expressions(order_by, |e| {
+                match e {
+                    Expr::Subquery(sub)
+                    | Expr::InSubquery { subquery: sub, .. }
+                    | Expr::Exists { subquery: sub, .. } => walk_q(sub, found),
+                    _ => {}
+                }
+                if *found {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+        }
     }
     fn walk_se(se: &SetExpr, found: &mut bool) {
         if *found {
@@ -168,12 +184,14 @@ fn bare_numeric_target_precision(duck_type: &str) -> Option<u64> {
         "INTEGER" | "INT" | "INT4" | "SIGNED" | "UINTEGER" | "UINT32" => Some(10),
         "BIGINT" | "INT8" | "LONG" => Some(19),
         "UBIGINT" | "UINT64" => Some(20),
+        "HUGEINT" | "INT128" | "UHUGEINT" | "UINT128" => Some(38),
         _ => None,
     }
 }
 
 fn infer_ast_lossless_integer_precision(arg: &Expr) -> Option<u64> {
     match arg {
+        Expr::Nested(inner) => infer_ast_lossless_integer_precision(inner),
         Expr::Value(v) => match &v.value {
             Value::Number(s, _) if !s.contains(['.', 'e', 'E']) => {
                 if s.parse::<i32>().is_ok() {
@@ -182,6 +200,8 @@ fn infer_ast_lossless_integer_precision(arg: &Expr) -> Option<u64> {
                     Some(19)
                 } else if s.parse::<u64>().is_ok() {
                     Some(20)
+                } else if s.parse::<i128>().is_ok() {
+                    Some(38)
                 } else {
                     None
                 }
@@ -211,6 +231,8 @@ fn infer_ast_lossless_integer_precision(arg: &Expr) -> Option<u64> {
                     Some(10)
                 } else if lit.parse::<i64>().is_ok() {
                     Some(19)
+                } else if lit.parse::<i128>().is_ok() {
+                    Some(38)
                 } else {
                     None
                 }
@@ -227,6 +249,7 @@ fn infer_ast_lossless_integer_precision(arg: &Expr) -> Option<u64> {
                 "integer" | "int" | "int4" | "uinteger" => Some(10),
                 "bigint" | "int8" => Some(19),
                 "ubigint" => Some(20),
+                "hugeint" | "int128" | "uhugeint" => Some(38),
                 _ => None,
             }
         }
@@ -303,37 +326,35 @@ impl<'a> BareNumericResolver<'a> {
         }
     }
 
-    fn walk_table_factor(&mut self, tf: &mut TableFactor, ctes: &[Cte], rec: bool) {
-        match tf {
-            TableFactor::Derived { subquery, .. } => self.walk_query(subquery, ctes, rec),
-            TableFactor::NestedJoin {
-                table_with_joins, ..
-            } => {
-                self.walk_table_factor(&mut table_with_joins.relation, ctes, rec);
-                for j in &mut table_with_joins.joins {
-                    self.walk_table_factor(&mut j.relation, ctes, rec);
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn walk_select(&mut self, select: &mut Select, ctes: &[Cte], rec: bool) {
-        for twj in &mut select.from {
-            self.walk_table_factor(&mut twj.relation, ctes, rec);
-            for j in &mut twj.joins {
-                self.walk_table_factor(&mut j.relation, ctes, rec);
+        let mut outer_subquery_depth = 0usize;
+        struct SelectSubqueryWalker<'a, 'b> {
+            resolver: &'a mut BareNumericResolver<'b>,
+            ctes: &'a [Cte],
+            rec: bool,
+            depth: &'a mut usize,
+        }
+        impl VisitorMut for SelectSubqueryWalker<'_, '_> {
+            type Break = ();
+            fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+                if *self.depth == 0 {
+                    self.resolver.walk_query(q, self.ctes, self.rec);
+                }
+                *self.depth += 1;
+                ControlFlow::Continue(())
+            }
+            fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+                *self.depth = self.depth.saturating_sub(1);
+                ControlFlow::Continue(())
             }
         }
-        let _ = visit_expressions_mut(select, |e| {
-            if let Expr::Subquery(sub)
-            | Expr::InSubquery { subquery: sub, .. }
-            | Expr::Exists { subquery: sub, .. } = e
-            {
-                self.walk_query(sub, ctes, rec);
-            }
-            ControlFlow::<()>::Continue(())
-        });
+        let mut walker = SelectSubqueryWalker {
+            resolver: self,
+            ctes,
+            rec,
+            depth: &mut outer_subquery_depth,
+        };
+        let _ = VisitMut::visit(select, &mut walker);
 
         let with_for_probe = if ctes.is_empty() {
             None
@@ -455,6 +476,20 @@ impl<'a> BareNumericResolver<'a> {
             };
             if let Some(p) = self.describe_single_col_precision(&probe_query.to_string()) {
                 return Some(p);
+            }
+            let has_nonempty_group_by = matches!(
+                probe_query.body.as_ref(),
+                SetExpr::Select(s)
+                    if !matches!(&s.group_by, GroupByExpr::Expressions(e, _) if e.is_empty())
+            );
+            if has_nonempty_group_by {
+                let mut retry = probe_query;
+                if let SetExpr::Select(ref mut s) = *retry.body {
+                    s.group_by = GroupByExpr::Expressions(vec![], vec![]);
+                }
+                if let Some(p) = self.describe_single_col_precision(&retry.to_string()) {
+                    return Some(p);
+                }
             }
         }
         if let Some(body) = body_for_sort {
@@ -622,35 +657,6 @@ impl<'a> SetOpChecker<'a> {
         }
     }
 
-    fn walk_table_factor(
-        &mut self,
-        tf: &mut TableFactor,
-        ctes: &[Cte],
-        rec: bool,
-        in_recursive_body: bool,
-    ) -> Result<()> {
-        match tf {
-            TableFactor::Derived { subquery, .. } => {
-                self.walk_query(subquery, ctes, rec, in_recursive_body)
-            }
-            TableFactor::NestedJoin {
-                table_with_joins, ..
-            } => {
-                self.walk_table_factor(
-                    &mut table_with_joins.relation,
-                    ctes,
-                    rec,
-                    in_recursive_body,
-                )?;
-                for j in &mut table_with_joins.joins {
-                    self.walk_table_factor(&mut j.relation, ctes, rec, in_recursive_body)?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
     fn walk_select(
         &mut self,
         select: &mut Select,
@@ -658,24 +664,44 @@ impl<'a> SetOpChecker<'a> {
         rec: bool,
         in_recursive_body: bool,
     ) -> Result<()> {
-        for twj in &mut select.from {
-            self.walk_table_factor(&mut twj.relation, ctes, rec, in_recursive_body)?;
-            for j in &mut twj.joins {
-                self.walk_table_factor(&mut j.relation, ctes, rec, in_recursive_body)?;
+        let mut depth = 0usize;
+        let mut sub_err: Option<EngineError> = None;
+        struct SelectSubqueryChecker<'a, 'b> {
+            checker: &'a mut SetOpChecker<'b>,
+            ctes: &'a [Cte],
+            rec: bool,
+            in_recursive_body: bool,
+            depth: &'a mut usize,
+            err: &'a mut Option<EngineError>,
+        }
+        impl VisitorMut for SelectSubqueryChecker<'_, '_> {
+            type Break = ();
+            fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+                if *self.depth == 0
+                    && let Err(e) =
+                        self.checker
+                            .walk_query(q, self.ctes, self.rec, self.in_recursive_body)
+                {
+                    *self.err = Some(e);
+                    return ControlFlow::Break(());
+                }
+                *self.depth += 1;
+                ControlFlow::Continue(())
+            }
+            fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+                *self.depth = self.depth.saturating_sub(1);
+                ControlFlow::Continue(())
             }
         }
-        let mut sub_err: Option<EngineError> = None;
-        let _ = visit_expressions_mut(select, |e| {
-            if let Expr::Subquery(sub)
-            | Expr::InSubquery { subquery: sub, .. }
-            | Expr::Exists { subquery: sub, .. } = e
-                && let Err(err) = self.walk_query(sub, ctes, rec, in_recursive_body)
-            {
-                sub_err = Some(err);
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        });
+        let mut walker = SelectSubqueryChecker {
+            checker: self,
+            ctes,
+            rec,
+            in_recursive_body,
+            depth: &mut depth,
+            err: &mut sub_err,
+        };
+        let _ = VisitMut::visit(select, &mut walker);
         if let Some(err) = sub_err {
             return Err(err);
         }
@@ -724,7 +750,7 @@ impl<'a> SetOpChecker<'a> {
             return Ok(());
         };
         for col_idx in 0..col_count {
-            let mut first_cat: Option<&'static str> = None;
+            let mut first_cat: Option<PgTypeCategory> = None;
             let mut first_type = String::new();
             let mut concrete_types: Vec<String> = Vec::with_capacity(branches.len());
             for (branch, cols) in branches.iter().zip(&branch_cols) {
@@ -733,16 +759,16 @@ impl<'a> SetOpChecker<'a> {
                     continue;
                 }
                 let cat = pg_set_op_type_category(col_type);
-                if cat == "unknown" {
+                if cat.is_unknown() {
                     continue;
                 }
                 concrete_types.push(col_type.clone());
-                match first_cat {
+                match &first_cat {
                     None => {
                         first_cat = Some(cat);
                         first_type = col_type.clone();
                     }
-                    Some(prev) if prev != cat => {
+                    Some(prev) if !cats_compatible(prev, &cat) => {
                         return Err(EngineError::new(
                             "42804",
                             format!(
@@ -755,14 +781,32 @@ impl<'a> SetOpChecker<'a> {
                     _ => {}
                 }
             }
-            if let Some(cat) = first_cat
-                && cat != "string"
-                && cat != "unknown"
-                && let Some(target_type) = choose_common_cast_type(cat, &concrete_types)
+            if let Some(cat) = &first_cat
+                && !matches!(
+                    cat,
+                    PgTypeCategory::Unknown | PgTypeCategory::Scalar(PgScalarCategory::String)
+                )
+                && let Some(target_type) =
+                    choose_common_cast_type(cat, &concrete_types, branches, col_idx)
             {
-                for branch in branches.iter_mut() {
-                    if cast_unknown_leaf_strings(branch, col_idx, &target_type) {
-                        self.changed = true;
+                let cat_matches_concrete =
+                    !matches!(cat, PgTypeCategory::Scalar(PgScalarCategory::String));
+                if cat_matches_concrete {
+                    for (branch, cols) in branches.iter_mut().zip(&branch_cols) {
+                        let allow_values_mixed =
+                            matches!(unwrap_set_query(branch), SetExpr::Values(_))
+                                && !matches!(
+                                    pg_set_op_type_category(&cols[col_idx]),
+                                    PgTypeCategory::Scalar(PgScalarCategory::String)
+                                );
+                        if cast_unknown_leaf_strings(
+                            branch,
+                            col_idx,
+                            &target_type,
+                            allow_values_mixed,
+                        ) {
+                            self.changed = true;
+                        }
                     }
                 }
             }
@@ -792,7 +836,7 @@ fn collect_set_op_branches_mut<'a>(
 }
 
 fn deparse_set_op_branch(branch: &SetExpr, ctes: &[Cte], rec: bool) -> String {
-    let inner = match branch {
+    let mut inner = match branch {
         SetExpr::Query(q) => {
             let mut cloned = q.as_ref().clone();
             cloned.order_by = None;
@@ -814,23 +858,30 @@ fn deparse_set_op_branch(branch: &SetExpr, ctes: &[Cte], rec: bool) -> String {
             pipe_operators: vec![],
         },
     };
-    if ctes.is_empty() {
-        inner.to_string()
-    } else {
-        let with = With {
+    if !ctes.is_empty() {
+        let mut merged_ctes = ctes.to_vec();
+        let mut merged_rec = rec;
+        if let Some(existing_with) = inner.with.take() {
+            merged_rec |= existing_with.recursive;
+            merged_ctes.extend(existing_with.cte_tables);
+        }
+        inner.with = Some(With {
             with_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
-            recursive: rec,
-            cte_tables: ctes.to_vec(),
-        };
-        format!("{with} {inner}")
+            recursive: merged_rec,
+            cte_tables: merged_ctes,
+        });
     }
+    inner.to_string()
 }
 
 fn describe_branch_columns(conn: &Connection, sql: &str) -> Result<Vec<String>> {
     let mut stmt = conn
         .prepare(&format!("DESCRIBE {sql}"))
         .map_err(engine_error)?;
-    let mut rows = stmt.query([]).map_err(engine_error)?;
+    let nulls = vec![duckdb::types::Value::Null; stmt.parameter_count()];
+    let mut rows = stmt
+        .query(duckdb::params_from_iter(nulls.iter()))
+        .map_err(engine_error)?;
     let mut types = Vec::new();
     while let Some(row) = rows.next().map_err(engine_error)? {
         let data_type: String = row.get(1).map_err(engine_error)?;
@@ -839,15 +890,37 @@ fn describe_branch_columns(conn: &Connection, sql: &str) -> Result<Vec<String>> 
     Ok(types)
 }
 
+fn unwrap_set_query(branch: &SetExpr) -> &SetExpr {
+    let mut cur = branch;
+    while let SetExpr::Query(q) = cur
+        && q.with.is_none()
+    {
+        cur = &q.body;
+    }
+    cur
+}
+
+fn unwrap_set_query_mut(branch: &mut SetExpr) -> &mut SetExpr {
+    let mut cur = branch;
+    while matches!(cur, SetExpr::Query(q) if q.with.is_none()) {
+        let SetExpr::Query(q) = cur else {
+            unreachable!()
+        };
+        cur = &mut q.body;
+    }
+    cur
+}
+
 fn is_unknown_literal_expr(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Value(v) if matches!(v.value, Value::Null | Value::SingleQuotedString(_))
-    )
+    match expr {
+        Expr::Nested(inner) => is_unknown_literal_expr(inner),
+        Expr::Value(v) => matches!(v.value, Value::Null | Value::SingleQuotedString(_)),
+        _ => false,
+    }
 }
 
 fn is_unknown_leaf_column(branch: &SetExpr, col_idx: usize) -> bool {
-    match branch {
+    match unwrap_set_query(branch) {
         SetExpr::Select(s) => {
             if s.projection.iter().any(|p| {
                 matches!(
@@ -875,28 +948,35 @@ fn is_unknown_leaf_column(branch: &SetExpr, col_idx: usize) -> bool {
 }
 
 fn cast_string_literal(expr: &mut Expr, target_type: &DataType) -> bool {
-    if let Expr::Value(v) = expr
-        && matches!(v.value, Value::SingleQuotedString(_))
-    {
-        *expr = Expr::Cast {
-            kind: CastKind::Cast,
-            expr: Box::new(expr.clone()),
-            data_type: target_type.clone(),
-            array: false,
-            format: None,
-        };
-        return true;
+    match expr {
+        Expr::Nested(inner) => cast_string_literal(inner, target_type),
+        Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_)) => {
+            *expr = Expr::Cast {
+                kind: CastKind::Cast,
+                expr: Box::new(expr.clone()),
+                data_type: target_type.clone(),
+                array: false,
+                format: None,
+            };
+            true
+        }
+        _ => false,
     }
-    false
 }
 
-fn cast_unknown_leaf_strings(branch: &mut SetExpr, col_idx: usize, target_type: &DataType) -> bool {
-    if !is_unknown_leaf_column(branch, col_idx) {
+fn cast_unknown_leaf_strings(
+    branch: &mut SetExpr,
+    col_idx: usize,
+    target_type: &DataType,
+    allow_values_mixed: bool,
+) -> bool {
+    let is_all_unknown = is_unknown_leaf_column(branch, col_idx);
+    if !is_all_unknown && !allow_values_mixed {
         return false;
     }
     let mut changed = false;
-    match branch {
-        SetExpr::Select(s) => {
+    match unwrap_set_query_mut(branch) {
+        SetExpr::Select(s) if is_all_unknown => {
             if let Some(SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) =
                 s.projection.get_mut(col_idx)
             {
@@ -932,18 +1012,61 @@ fn normalize_duckdb_base_type(duck_type: &str) -> String {
     }
 }
 
-fn pg_set_op_type_category(duck_type: &str) -> &'static str {
-    match normalize_duckdb_base_type(duck_type).as_str() {
-        "" | "SQLNULL" | "UNKNOWN" | "ANY" | "NULL" | "\"NULL\"" => "unknown",
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PgScalarCategory {
+    Numeric,
+    String,
+    Boolean,
+    Binary,
+    Timestamp,
+    Time,
+    Interval,
+    Uuid,
+    Json,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum PgTypeCategory {
+    Unknown,
+    Scalar(PgScalarCategory),
+    Array(Box<PgTypeCategory>),
+    Other(String),
+}
+
+impl PgTypeCategory {
+    fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+}
+
+fn cats_compatible(a: &PgTypeCategory, b: &PgTypeCategory) -> bool {
+    match (a, b) {
+        (PgTypeCategory::Unknown, _) | (_, PgTypeCategory::Unknown) => true,
+        (PgTypeCategory::Array(ea), PgTypeCategory::Array(eb)) => cats_compatible(ea, eb),
+        _ => a == b,
+    }
+}
+
+fn pg_set_op_type_category(duck_type: &str) -> PgTypeCategory {
+    let norm = normalize_duckdb_base_type(duck_type);
+    if let Some(inner) = norm.strip_suffix("[]") {
+        return PgTypeCategory::Array(Box::new(pg_set_op_type_category(inner.trim())));
+    }
+    match norm.as_str() {
+        "" | "SQLNULL" | "UNKNOWN" | "ANY" | "NULL" | "\"NULL\"" => PgTypeCategory::Unknown,
         "TINYINT" | "SMALLINT" | "INTEGER" | "BIGINT" | "HUGEINT" | "UTINYINT" | "USMALLINT"
         | "UINTEGER" | "UBIGINT" | "UHUGEINT" | "INT1" | "INT2" | "INT4" | "INT8" | "INT"
         | "INT128" | "UINT4" | "UINT64" | "FLOAT" | "FLOAT4" | "REAL" | "DOUBLE" | "FLOAT8"
-        | "DOUBLE PRECISION" | "DECIMAL" | "NUMERIC" => "numeric",
-        "VARCHAR" | "TEXT" | "STRING" | "CHAR" | "BPCHAR" | "NVARCHAR" | "CHARACTER VARYING" => {
-            "string"
+        | "DOUBLE PRECISION" | "DECIMAL" | "NUMERIC" => {
+            PgTypeCategory::Scalar(PgScalarCategory::Numeric)
         }
-        "BOOLEAN" | "BOOL" => "boolean",
-        "BLOB" | "BYTEA" | "VARBINARY" | "BINARY" => "binary",
+        "VARCHAR" | "TEXT" | "STRING" | "CHAR" | "BPCHAR" | "NVARCHAR" | "CHARACTER VARYING" => {
+            PgTypeCategory::Scalar(PgScalarCategory::String)
+        }
+        "BOOLEAN" | "BOOL" => PgTypeCategory::Scalar(PgScalarCategory::Boolean),
+        "BLOB" | "BYTEA" | "VARBINARY" | "BINARY" => {
+            PgTypeCategory::Scalar(PgScalarCategory::Binary)
+        }
         "DATE"
         | "TIMESTAMP"
         | "TIMESTAMP WITHOUT TIME ZONE"
@@ -951,12 +1074,95 @@ fn pg_set_op_type_category(duck_type: &str) -> &'static str {
         | "TIMESTAMP_MS"
         | "TIMESTAMP_NS"
         | "TIMESTAMP WITH TIME ZONE"
-        | "TIMESTAMPTZ" => "timestamp",
-        "TIME" | "TIME WITHOUT TIME ZONE" | "TIME WITH TIME ZONE" | "TIMETZ" => "time",
-        "INTERVAL" => "interval",
-        "UUID" => "uuid",
-        "JSON" | "JSONB" => "json",
-        _ => "other",
+        | "TIMESTAMPTZ" => PgTypeCategory::Scalar(PgScalarCategory::Timestamp),
+        "TIME" | "TIME WITHOUT TIME ZONE" | "TIME WITH TIME ZONE" | "TIMETZ" => {
+            PgTypeCategory::Scalar(PgScalarCategory::Time)
+        }
+        "INTERVAL" => PgTypeCategory::Scalar(PgScalarCategory::Interval),
+        "UUID" => PgTypeCategory::Scalar(PgScalarCategory::Uuid),
+        "JSON" | "JSONB" => PgTypeCategory::Scalar(PgScalarCategory::Json),
+        _ => PgTypeCategory::Other(norm),
+    }
+}
+
+fn string_literal_value(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Nested(inner) => string_literal_value(inner),
+        Expr::Value(v) => match &v.value {
+            Value::SingleQuotedString(s) => Some(s.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_decimal_string_dims(s: &str) -> Option<(i64, i64)> {
+    let t = s.trim();
+    let t = t.strip_prefix(['+', '-']).unwrap_or(t);
+    if t.is_empty() || t.contains(['e', 'E']) {
+        return None;
+    }
+    let mut parts = t.split('.');
+    let int_raw = parts.next().unwrap_or("");
+    let frac_raw = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if !int_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let frac_len = match frac_raw {
+        None => {
+            if int_raw.is_empty() {
+                return None;
+            }
+            0i64
+        }
+        Some(f) => {
+            if (int_raw.is_empty() && f.is_empty()) || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            f.len() as i64
+        }
+    };
+    let int_trimmed = int_raw.trim_start_matches('0');
+    let int_len = int_trimmed.len().max(1) as i64;
+    Some((int_len, frac_len))
+}
+
+fn collect_branch_decimal_dims(
+    branches: &[&mut SetExpr],
+    col_idx: usize,
+    max_int_digits: &mut i64,
+    max_scale: &mut i64,
+) {
+    for branch in branches {
+        let mut inspect_expr = |e: &Expr| {
+            if let Some(s) = string_literal_value(e)
+                && let Some((int_d, scale)) = parse_decimal_string_dims(s)
+            {
+                *max_int_digits = (*max_int_digits).max(int_d);
+                *max_scale = (*max_scale).max(scale);
+            }
+        };
+        match unwrap_set_query(branch) {
+            SetExpr::Select(s) => {
+                if let Some(
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. },
+                ) = s.projection.get(col_idx)
+                {
+                    inspect_expr(e);
+                }
+            }
+            SetExpr::Values(v) => {
+                for row in &v.rows {
+                    if let Some(e) = row.get(col_idx) {
+                        inspect_expr(e);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -981,12 +1187,20 @@ fn parse_decimal_dims(duck_type: &str) -> Option<(u64, i64)> {
     }
 }
 
-fn choose_common_cast_type(cat: &str, concrete_types: &[String]) -> Option<DataType> {
+fn choose_common_cast_type(
+    cat: &PgTypeCategory,
+    concrete_types: &[String],
+    branches: &[&mut SetExpr],
+    col_idx: usize,
+) -> Option<DataType> {
     if concrete_types.is_empty() {
         return None;
     }
-    match cat {
-        "numeric" => {
+    let PgTypeCategory::Scalar(scalar) = cat else {
+        return None;
+    };
+    match scalar {
+        PgScalarCategory::Numeric => {
             let mut best_rank = 0u8;
             let mut best_type: Option<DataType> = None;
             let mut max_int_digits: i64 = 0;
@@ -1043,15 +1257,18 @@ fn choose_common_cast_type(cat: &str, concrete_types: &[String]) -> Option<DataT
                 }
             }
             if best_rank == 4 {
-                let prec = (max_int_digits + max_scale).clamp(1, 38) as u64;
-                let scale = max_scale.min(prec as i64);
+                collect_branch_decimal_dims(branches, col_idx, &mut max_int_digits, &mut max_scale);
+                let scale = max_scale.clamp(0, 38);
+                let prec = (max_int_digits + scale).clamp(scale.max(1), 38) as u64;
+                let final_scale = scale.min(prec as i64);
                 return Some(DataType::Numeric(ExactNumberInfo::PrecisionAndScale(
-                    prec, scale,
+                    prec,
+                    final_scale,
                 )));
             }
             best_type
         }
-        "timestamp" => {
+        PgScalarCategory::Timestamp => {
             let mut rank = 0u8;
             for dt in concrete_types {
                 match normalize_duckdb_base_type(dt).as_str() {
@@ -1072,7 +1289,7 @@ fn choose_common_cast_type(cat: &str, concrete_types: &[String]) -> Option<DataT
                 _ => None,
             }
         }
-        "time" => {
+        PgScalarCategory::Time => {
             for dt in concrete_types {
                 let base = normalize_duckdb_base_type(dt);
                 if base == "TIMETZ" || base == "TIME WITH TIME ZONE" {
@@ -1081,15 +1298,15 @@ fn choose_common_cast_type(cat: &str, concrete_types: &[String]) -> Option<DataT
             }
             Some(DataType::Time(None, TimezoneInfo::None))
         }
-        "boolean" => Some(DataType::Boolean),
-        "interval" => Some(DataType::Interval {
+        PgScalarCategory::Boolean => Some(DataType::Boolean),
+        PgScalarCategory::Interval => Some(DataType::Interval {
             fields: None,
             precision: None,
         }),
-        "uuid" => Some(DataType::Uuid),
-        "json" => Some(DataType::JSON),
-        "binary" => Some(DataType::Bytea),
-        _ => None,
+        PgScalarCategory::Uuid => Some(DataType::Uuid),
+        PgScalarCategory::Json => Some(DataType::JSON),
+        PgScalarCategory::Binary => Some(DataType::Bytea),
+        PgScalarCategory::String => None,
     }
 }
 
@@ -1158,6 +1375,42 @@ mod tests {
                 .to_ascii_uppercase()
                 .contains("CAST('2' AS INT"),
             "expected untyped literal cast in {literal_aligned}"
+        );
+
+        let arr_mismatch = prepare_query_sql(
+            &conn,
+            "SELECT ARRAY[1] UNION SELECT ARRAY['a'::text]",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(arr_mismatch.sqlstate, "42804");
+
+        let param_union =
+            prepare_query_sql(&conn, "SELECT $1::int UNION SELECT '2'", false).unwrap();
+        assert!(param_union.to_ascii_uppercase().contains("CAST('2' AS INT"));
+
+        let widened_decimal = prepare_query_sql(
+            &conn,
+            "SELECT 1.25::NUMERIC(5,2) UNION SELECT '123456.789'",
+            false,
+        )
+        .unwrap();
+        assert!(
+            widened_decimal.contains("(9,3)") || widened_decimal.contains("(9, 3)"),
+            "expected widened decimal(9,3) cast in {widened_decimal}"
+        );
+
+        let group_bare = prepare_query_sql(
+            &conn,
+            "WITH v(x) AS (VALUES (1::bigint), (2::bigint)) SELECT count(x)::numeric AS c FROM v GROUP BY 1",
+            false,
+        )
+        .unwrap();
+        assert!(
+            group_bare.contains("(19,0)")
+                || group_bare.contains("(20,0)")
+                || group_bare.contains("(38,0)"),
+            "expected resolved bare numeric in {group_bare}"
         );
     }
 }

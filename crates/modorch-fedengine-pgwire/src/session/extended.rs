@@ -60,7 +60,13 @@ impl ExtendedQueryHandler for Backend {
                 )));
             }
         }
-        let types = message
+        let clear_unnamed = |client: &C| {
+            if name == DEFAULT_NAME {
+                client.portal_store().rm_statement(DEFAULT_NAME);
+                self.names.lock().unwrap().statements.remove(DEFAULT_NAME);
+            }
+        };
+        let types = match message
             .type_oids
             .iter()
             .map(|oid| {
@@ -72,8 +78,22 @@ impl ExtendedQueryHandler for Backend {
                         .ok_or_else(|| pg_error(EngineError::unsupported("unknown parameter OID")))
                 }
             })
-            .collect::<PgWireResult<Vec<_>>>()?;
-        if let Some(stmt) = self.parse_sql(client, &message.query, &types).await? {
+            .collect::<PgWireResult<Vec<_>>>()
+        {
+            Ok(types) => types,
+            Err(err) => {
+                clear_unnamed(client);
+                return Err(err);
+            }
+        };
+        let stmt = match self.parse_sql(client, &message.query, &types).await {
+            Ok(stmt) => stmt,
+            Err(err) => {
+                clear_unnamed(client);
+                return Err(err);
+            }
+        };
+        if let Some(stmt) = stmt {
             client
                 .portal_store()
                 .put_statement(Arc::new(StoredStatement::new(name.clone(), stmt, types)));

@@ -16,6 +16,44 @@ pub(super) enum MemoryPressure {
     Critical,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PsiMemoryPressure {
+    pub(super) some_avg10: f64,
+    pub(super) full_avg10: f64,
+    pub(super) stalled: bool,
+}
+
+pub(super) fn parse_memory_pressure_psi(content: &str) -> Option<PsiMemoryPressure> {
+    let parse_avg10 = |prefix: &str| -> Option<f64> {
+        let line = content
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(prefix))?;
+        let raw = line
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("avg10="))?;
+        let value = raw.parse::<f64>().ok()?;
+        (value.is_finite() && value >= 0.0).then_some(value)
+    };
+    let some = parse_avg10("some");
+    let full = parse_avg10("full");
+    if some.is_none() && full.is_none() {
+        return None;
+    }
+    let some_avg10 = some.unwrap_or(0.0);
+    let full_avg10 = full.unwrap_or(0.0);
+    let stalled = full_avg10 >= 5.0 || some_avg10 >= 10.0;
+    Some(PsiMemoryPressure {
+        some_avg10,
+        full_avg10,
+        stalled,
+    })
+}
+
+pub(super) fn read_cgroup_memory_pressure() -> Option<PsiMemoryPressure> {
+    let content = std::fs::read_to_string("/sys/fs/cgroup/memory.pressure").ok()?;
+    parse_memory_pressure_psi(&content)
+}
+
 #[derive(Default)]
 struct Resident {
     rss_kib: Option<u64>,
@@ -71,20 +109,34 @@ pub(super) fn pressure_for_usage(rss_bytes: u64, budget_bytes: u64) -> MemoryPre
     }
 }
 
+pub(super) fn pressure_with_psi(
+    rss_bytes: Option<u64>,
+    budget_bytes: u64,
+    psi: Option<PsiMemoryPressure>,
+) -> MemoryPressure {
+    let base = rss_bytes
+        .map(|rss| pressure_for_usage(rss, budget_bytes))
+        .unwrap_or(MemoryPressure::Normal);
+    if psi.is_some_and(|p| p.stalled) && base == MemoryPressure::Normal {
+        MemoryPressure::Elevated
+    } else {
+        base
+    }
+}
+
 pub(super) fn sample_pressure(
     budget_bytes: u64,
     metrics: Option<&EngineMetrics>,
-) -> (MemoryPressure, Option<u64>) {
+) -> (MemoryPressure, Option<u64>, Option<PsiMemoryPressure>) {
     let rss_bytes = Resident::read().rss_kib.map(|kib| kib.saturating_mul(1024));
-    let pressure = rss_bytes
-        .map(|rss| pressure_for_usage(rss, budget_bytes))
-        .unwrap_or(MemoryPressure::Normal);
+    let psi = read_cgroup_memory_pressure();
+    let pressure = pressure_with_psi(rss_bytes, budget_bytes, psi);
     if pressure != MemoryPressure::Normal
         && let Some(m) = metrics
     {
         m.memory_pressure_events.fetch_add(1, Ordering::Relaxed);
     }
-    (pressure, rss_bytes)
+    (pressure, rss_bytes, psi)
 }
 
 pub(super) fn cleanup_stale_spools(temp_dir: &str) {
@@ -250,6 +302,45 @@ mod tests {
         assert_eq!(pressure_for_usage(700, 1000), MemoryPressure::Normal);
         assert_eq!(pressure_for_usage(800, 1000), MemoryPressure::Elevated);
         assert_eq!(pressure_for_usage(920, 1000), MemoryPressure::Critical);
+    }
+
+    #[test]
+    fn psi_memory_pressure_parses_thresholds_and_elevates_normal_usage() {
+        let normal = parse_memory_pressure_psi(
+            "some avg10=1.25 avg60=0.50 avg300=0.10 total=10\nfull avg10=0.50 avg60=0.20 avg300=0.05 total=4\n",
+        )
+        .unwrap();
+        assert!(!normal.stalled);
+        assert_eq!(normal.some_avg10, 1.25);
+        assert_eq!(normal.full_avg10, 0.50);
+        assert_eq!(
+            pressure_with_psi(Some(100), 1000, Some(normal)),
+            MemoryPressure::Normal
+        );
+
+        let some_stalled = parse_memory_pressure_psi(
+            "some avg10=10.00 avg60=1.00 avg300=0.50 total=100\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+        assert!(some_stalled.stalled);
+        assert_eq!(
+            pressure_with_psi(Some(100), 1000, Some(some_stalled)),
+            MemoryPressure::Elevated
+        );
+        assert_eq!(
+            pressure_with_psi(Some(950), 1000, Some(some_stalled)),
+            MemoryPressure::Critical
+        );
+
+        let full_stalled = parse_memory_pressure_psi(
+            "some avg10=4.00 avg60=1.00 avg300=0.50 total=100\nfull avg10=5.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+        assert!(full_stalled.stalled);
+
+        assert!(parse_memory_pressure_psi("unrelated line").is_none());
+        assert!(parse_memory_pressure_psi("some avg10=NaN\nfull avg10=inf\n").is_none());
+        assert!(parse_memory_pressure_psi("some avg10=-1.5\n").is_none());
     }
 
     #[test]

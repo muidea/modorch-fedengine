@@ -2117,7 +2117,6 @@ fn review_regression_pushdown_generate_series_explain_and_param_edge_cases() {
         "SELECT name FROM mysql_erp.erp.t WHERE name SIMILAR TO 'a%'",
         "SELECT substring(name from 1 for 2) FROM mysql_erp.erp.t",
         "SELECT trim(name) FROM mysql_erp.erp.t",
-        "SELECT extract(year from ts) FROM mysql_erp.erp.t",
         "SELECT overlay(name placing 'x' from 1 for 1) FROM mysql_erp.erp.t",
         "SELECT i FROM mysql_erp.erp.t FETCH FIRST 5 ROWS ONLY",
         "SELECT i FROM mysql_erp.erp.t OFFSET 2",
@@ -2131,6 +2130,22 @@ fn review_regression_pushdown_generate_series_explain_and_param_edge_cases() {
             "expected local fallback for {local_sql}, got {rewritten}"
         );
     }
+
+    // FQE 9.00.00.00 temporal pushdown pushes EXTRACT(YEAR FROM ts) to MySQL.
+    let extract_analyzed = a
+        .analyze("SELECT extract(year from ts) FROM mysql_erp.erp.t")
+        .unwrap();
+    let extract_rewritten = rewrite_pushdown(
+        &extract_analyzed.sql,
+        &extract_analyzed.sources,
+        &cfg.datasources,
+    )
+    .unwrap();
+    assert!(
+        extract_rewritten.contains("mysql_query")
+            && extract_rewritten.contains("EXTRACT(YEAR FROM `ts`)"),
+        "{extract_rewritten}"
+    );
 
     // High #7: scalar generate_series bounded at 10_000, while FROM range(...) remains allowed.
     let too_many = a.analyze("SELECT generate_series(1, 20000)").unwrap_err();
@@ -2218,6 +2233,22 @@ fn mysql_family_pushdown_keeps_casts_arithmetic_regex_order_window_local() {
             "expected local fallback for {local_sql}, got {rewritten}"
         );
     }
+
+    // FQE 9.00.00.00 temporal pushdown pushes EXTRACT(YEAR FROM ts) to MySQL.
+    let extract_analyzed = a
+        .analyze("SELECT extract(year from ts) FROM mysql_erp.erp.t")
+        .unwrap();
+    let extract_rewritten = rewrite_pushdown(
+        &extract_analyzed.sql,
+        &extract_analyzed.sources,
+        &cfg.datasources,
+    )
+    .unwrap();
+    assert!(
+        extract_rewritten.contains("mysql_query")
+            && extract_rewritten.contains("EXTRACT(YEAR FROM `ts`)"),
+        "{extract_rewritten}"
+    );
 
     let pushable_sql =
         "SELECT i FROM mysql_erp.erp.t WHERE i = 1 AND EXISTS (SELECT 1 FROM mysql_erp.erp.u)";

@@ -473,7 +473,7 @@ fn read_core(
         )
     } else if source.kind == DataSourceKind::Oracle {
         format!(
-            "SELECT owner AS table_schema, table_name, column_name, column_id AS ordinal_position, data_type, CASE WHEN nullable = 'Y' THEN 'YES' ELSE 'NO' END AS is_nullable FROM all_tab_columns WHERE owner IN ({schemas_in}) ORDER BY owner, table_name, column_id"
+            "SELECT owner AS table_schema, table_name, column_name, column_id AS ordinal_position, data_type, CASE WHEN nullable = 'Y' THEN 'YES' ELSE 'NO' END AS is_nullable FROM all_tab_columns WHERE owner IN ({schemas_in}) AND column_id IS NOT NULL ORDER BY owner, table_name, column_id"
         )
     } else if source.kind == DataSourceKind::Sqlserver {
         if modern_sqlserver {
@@ -500,10 +500,14 @@ fn read_core(
             EngineError::new("40001", "remote DDL changed the scanned relation set")
         })?;
         let remote_type = metadata_text(row, 4)?;
+        let ordinal = row
+            .get::<_, Option<u32>>(3)
+            .map_err(engine_error)?
+            .unwrap_or_else(|| object.columns.len() as u32 + 1);
 
         object.columns.push(CatalogColumn {
             name: metadata_text(row, 2)?,
-            ordinal: row.get::<_, u32>(3).map_err(engine_error)?,
+            ordinal,
             remote_type,
             supported: false,
             mapped_type: None,

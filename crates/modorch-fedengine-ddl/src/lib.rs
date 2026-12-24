@@ -7,6 +7,7 @@ mod model;
 mod mutation;
 mod parameters;
 mod pushdown;
+mod temporal_pushdown;
 
 pub use analysis::{Analyzer, BindingNamespace, RelationNames};
 pub use ddl_intent::is_lossless_type_widening;
@@ -15,5 +16,8 @@ pub use model::{Analysis, DdlIntent, IndexIntent, IndexOwner, Kind, ObjectRef};
 pub use mutation::{build_guarded_mutation_plan, validate_kingbase_text_literals};
 pub use parameters::{cast_parameters, compact_parameters, infer_parameter_types, parameter_hints};
 pub use pushdown::{
-    rewrite as rewrite_pushdown, rewrite_with_timezone as rewrite_pushdown_with_timezone,
+    rewrite as rewrite_pushdown,
+    rewrite_with_temporal_context as rewrite_pushdown_with_temporal_context,
+    rewrite_with_timezone as rewrite_pushdown_with_timezone,
 };
+pub use temporal_pushdown::{lookup_windows_timezone, needs_mysql_tz_probe};

@@ -26,7 +26,9 @@ pub(crate) fn type_from_name(name: &str) -> Option<PgType> {
             "oidvector" => PgType::Catalog(30),
             "smallint[]" | "int2[]" => PgType::Catalog(1005),
             "oid[]" => PgType::Catalog(1028),
-            "text[]" | "varchar[]" | "name[]" => PgType::Catalog(1009),
+            "text[]" | "name[]" => PgType::Catalog(1009),
+            "varchar[]" | "character varying[]" => PgType::Catalog(1015),
+            "bpchar[]" | "char[]" | "character[]" => PgType::Catalog(1014),
             "smallint" | "int2" => PgType::Int2,
             "int" | "integer" | "int4" => PgType::Int4,
             "bigint" | "int8" => PgType::Int8,
@@ -38,7 +40,7 @@ pub(crate) fn type_from_name(name: &str) -> Option<PgType> {
             "date" => PgType::Date,
             "time" | "time without time zone" => PgType::Time,
             "timetz" | "time with time zone" => PgType::Timetz,
-            "timestamp" | "timestamp without time zone" => PgType::Timestamp,
+            "timestamp" | "timestamp without time zone" | "datetime" => PgType::Timestamp,
             "timestamptz" | "timestamp with time zone" => PgType::Timestamptz,
             "interval" => PgType::Interval,
             "point" => PgType::Point,
@@ -51,9 +53,10 @@ pub(crate) fn type_from_name(name: &str) -> Option<PgType> {
             "float4[]" | "real[]" => PgType::Catalog(1021),
             "float8[]" | "double precision[]" => PgType::Catalog(1022),
             "date[]" => PgType::Catalog(1182),
-            "time[]" => PgType::Catalog(1183),
-            "timestamp[]" => PgType::Catalog(1115),
-            "timestamptz[]" => PgType::Catalog(1185),
+            "time[]" | "time without time zone[]" => PgType::Catalog(1183),
+            "timetz[]" | "time with time zone[]" => PgType::Catalog(1270),
+            "timestamp[]" | "timestamp without time zone[]" => PgType::Catalog(1115),
+            "timestamptz[]" | "timestamp with time zone[]" => PgType::Catalog(1185),
             "interval[]" => PgType::Catalog(1187),
             "point[]" => PgType::Catalog(1017),
             "numeric[]" | "decimal[]" => PgType::Catalog(1231),
@@ -256,6 +259,8 @@ pub(crate) fn infer(expr: &Expr, b: &Bindings) -> Option<ColumnMeta> {
                 | "pg_encoding_to_char"
                 | "pg_typeof" => new(PgType::Text),
                 "to_regclass" => new(PgType::Catalog(2205)),
+                "to_date" | "pg_to_date" => new(PgType::Date),
+                "to_timestamp" | "pg_to_timestamp" => new(PgType::Timestamptz),
                 "current_schemas" => new(PgType::Catalog(1009)),
                 "pg_backend_pid" | "array_upper" | "array_lower" | "array_length"
                 | "cardinality" => new(PgType::Int4),
@@ -475,5 +480,21 @@ mod tests {
             panic!("not metadata")
         };
         assert!(plan.sql.contains("+ 1]"), "{}", plan.sql);
+
+        assert_eq!(type_from_name("varchar[]"), Some(PgType::Catalog(1015)));
+        assert_eq!(type_from_name("text[]"), Some(PgType::Catalog(1009)));
+        assert_eq!(
+            type_from_name("time with time zone[]"),
+            Some(PgType::Catalog(1270))
+        );
+        assert_eq!(
+            type_from_name("timestamp without time zone[]"),
+            Some(PgType::Catalog(1115))
+        );
+        assert_eq!(type_from_name("datetime"), Some(PgType::Timestamp));
+        let dt_stmt = crate::parse_pg("SELECT to_date('2026-01-01', 'YYYY-MM-DD'), to_timestamp('2026-01-01 00:00:00', 'YYYY-MM-DD HH24:MI:SS')").unwrap().remove(0);
+        let dt_cols = result_columns(&dt_stmt).unwrap();
+        assert_eq!(dt_cols[0].as_ref().unwrap().data_type, PgType::Date);
+        assert_eq!(dt_cols[1].as_ref().unwrap().data_type, PgType::Timestamptz);
     }
 }

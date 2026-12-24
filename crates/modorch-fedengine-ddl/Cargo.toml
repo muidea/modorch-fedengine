@@ -9,6 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+chrono.workspace = true
 modorch-fedengine-contract.workspace = true
 modorch-fedengine-core.workspace = true
 modorch-fedengine-pg-compat.workspace = true

@@ -14,6 +14,7 @@ use tokio::{
 
 fn configuration(temporary: &TestDirectory) -> Config {
     let mut config = Config::load("config/application.toml").unwrap();
+    config.write_enabled = true;
     config.pgwire.listen = "127.0.0.1:0".into();
     config.users[0].password_secret_ref = "USER".into();
     config.duckdb.database_path = temporary

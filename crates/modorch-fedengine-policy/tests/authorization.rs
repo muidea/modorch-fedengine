@@ -32,7 +32,10 @@ fn default_deny_readonly_and_granular_ddl_capabilities() {
             .analyze("INSERT INTO pg_crm.public.t VALUES(1)")
             .unwrap(),
     };
-    assert!(authorize(&c, &request).is_err());
+    assert_eq!(authorize(&c, &request).unwrap_err().sqlstate, "25006");
+    c.write_enabled = false;
+    assert_eq!(authorize(&c, &request).unwrap_err().sqlstate, "25006");
+    c.write_enabled = true;
     c.datasources[0].read_only = false;
     let request = Authorize {
         principal: "fedengine".into(),

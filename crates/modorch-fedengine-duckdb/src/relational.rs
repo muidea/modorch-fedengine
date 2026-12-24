@@ -50,6 +50,7 @@ fn rows(
                 "enabled",
                 "descending",
                 "nulls_first",
+                "enforced",
             ] {
                 if let Some(n) = value[field].as_u64() {
                     if n > 1 {
@@ -87,8 +88,22 @@ fn expr(v: &Value, name: &str, kind: DataSourceKind) -> Option<MetadataExpressio
 // MySQL 5.7/8 catalog literal defaults carry values, not SQL string syntax.
 // Translate only types whose literal representation is unambiguous; functions,
 // generated expressions, binary and temporal defaults retain an unsupported state.
-fn mysql_default(v: &Value) -> Option<MetadataExpression> {
+fn mysql_default(v: &Value, kind: DataSourceKind) -> Option<MetadataExpression> {
     let text = v.get("_default")?.as_str()?;
+    let default_is_null = v
+        .get("default_is_null")
+        .and_then(|flag| flag.as_bool().or_else(|| flag.as_i64().map(|n| n != 0)));
+    if default_is_null == Some(true) {
+        return None;
+    }
+    if kind == DataSourceKind::Mariadb
+        && default_is_null == Some(false)
+        && text.trim().eq_ignore_ascii_case("NULL")
+    {
+        // MariaDB 10.2.7+ reports SQL NULL defaults as bare 'NULL' with
+        // COLUMN_DEFAULT IS NOT NULL, while literal string 'NULL' is quoted as "'NULL'".
+        return None;
+    }
     let mut expression = MetadataExpression::source(text.to_owned(), DataSourceKind::Mysql)
         .unwrap_or(MetadataExpression {
             source_text: String::new(),
@@ -185,7 +200,7 @@ fn apply(
                 }
                 let mut props: ColumnProperties = decode(value.clone())?;
                 props.default = if kind.is_mysql_family() {
-                    mysql_default(&value)
+                    mysql_default(&value, kind)
                 } else {
                     expr(&value, "_default", kind)
                 };
@@ -384,6 +399,24 @@ fn pg_queries(version: u32, condition: &str) -> Vec<(&'static str, String)> {
     } else {
         "false"
     };
+    let all_visible = if version >= 90200 {
+        "c.relallvisible"
+    } else {
+        "NULL::int"
+    };
+    let inherited_filter = if version >= 100000 {
+        " AND NOT s.inherited"
+    } else {
+        ""
+    };
+    let (collation_col, collation_join) = if version >= 90100 {
+        (
+            "coll.collname",
+            " LEFT JOIN LATERAL unnest(i.indcollation) WITH ORDINALITY co(value,ord) ON co.ord=k.ord LEFT JOIN pg_collation coll ON coll.oid=co.value",
+        )
+    } else {
+        ("NULL::text", "")
+    };
     vec![
         (
             "storage",
@@ -400,7 +433,7 @@ fn pg_queries(version: u32, condition: &str) -> Vec<(&'static str, String)> {
         (
             "statistics",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('estimated_rows',c.reltuples,'pages',c.relpages,'all_visible_pages',c.relallvisible)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND {condition} ORDER BY 1,2"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('estimated_rows',c.reltuples,'pages',c.relpages,'all_visible_pages',{all_visible})::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND {condition} ORDER BY 1,2"
             ),
         ),
         (
@@ -412,7 +445,7 @@ fn pg_queries(version: u32, condition: &str) -> Vec<(&'static str, String)> {
         (
             "column_statistics",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('name',a.attname,'null_frac',s.null_frac,'avg_width',s.avg_width,'n_distinct',s.n_distinct)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_stats s ON s.schemaname=n.nspname AND s.tablename=c.relname AND s.attname=a.attname AND NOT s.inherited WHERE c.relkind IN ('r','v','m','f','p') AND a.attnum>0 AND NOT a.attisdropped AND {condition} ORDER BY 1,2,a.attnum"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('name',a.attname,'null_frac',s.null_frac,'avg_width',s.avg_width,'n_distinct',s.n_distinct)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_stats s ON s.schemaname=n.nspname AND s.tablename=c.relname AND s.attname=a.attname{inherited_filter} WHERE c.relkind IN ('r','v','m','f','p') AND a.attnum>0 AND NOT a.attisdropped AND {condition} ORDER BY 1,2,a.attnum"
             ),
         ),
         (
@@ -430,34 +463,58 @@ fn pg_queries(version: u32, condition: &str) -> Vec<(&'static str, String)> {
         (
             "indexes",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('_definition_safe',NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid='pg_class'::regclass AND xd.objid=i.indexrelid AND xd.deptype='n' AND NOT (xd.refclassid='pg_class'::regclass AND xd.refobjid=c.oid)),'source_id',i.indexrelid::text,'storage',json_build_object('main_bytes',pg_relation_size(ic.oid,'main'),'fsm_bytes',pg_relation_size(ic.oid,'fsm'),'vm_bytes',pg_relation_size(ic.oid,'vm'),'init_bytes',pg_relation_size(ic.oid,'init'),'table_bytes',pg_table_size(ic.oid),'indexes_bytes',pg_indexes_size(ic.oid),'total_bytes',pg_total_relation_size(ic.oid)),'activity',json_build_object('idx_scan',st.idx_scan,'idx_tup_read',st.idx_tup_read,'idx_tup_fetch',st.idx_tup_fetch),'name',ic.relname,'method',am.amname,'unique',i.indisunique,'primary',i.indisprimary,'valid',i.indisvalid,'enabled',i.indisready,'nulls_not_distinct',{nulls},'_definition',pg_get_indexdef(i.indexrelid),'_predicate',pg_get_expr(i.indpred,i.indrelid),'position',k.ord,'included',k.ord>{keys},'column',a.attname,'_expression',pg_get_indexdef(i.indexrelid,k.ord::int,true),'descending',CASE WHEN am.amname='btree' THEN (coalesce(opt.value,0)&1)<>0 END,'nulls_first',CASE WHEN am.amname='btree' THEN (coalesce(opt.value,0)&2)<>0 END,'collation',coll.collname,'operator_class',opc.opcname)::text FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_class ic ON ic.oid=i.indexrelid LEFT JOIN pg_stat_all_indexes st ON st.indexrelid=ic.oid JOIN pg_am am ON am.oid=ic.relam JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(num,ord) ON true LEFT JOIN LATERAL unnest(i.indoption) WITH ORDINALITY opt(value,ord) ON opt.ord=k.ord LEFT JOIN LATERAL unnest(i.indcollation) WITH ORDINALITY co(value,ord) ON co.ord=k.ord LEFT JOIN pg_collation coll ON coll.oid=co.value LEFT JOIN LATERAL unnest(i.indclass) WITH ORDINALITY op(value,ord) ON op.ord=k.ord LEFT JOIN pg_opclass opc ON opc.oid=op.value LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num WHERE {condition} ORDER BY 1,2,ic.relname,k.ord"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('_definition_safe',NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid='pg_class'::regclass AND xd.objid=i.indexrelid AND xd.deptype='n' AND NOT (xd.refclassid='pg_class'::regclass AND xd.refobjid=c.oid)),'source_id',i.indexrelid::text,'storage',json_build_object('main_bytes',pg_relation_size(ic.oid,'main'),'fsm_bytes',pg_relation_size(ic.oid,'fsm'),'vm_bytes',pg_relation_size(ic.oid,'vm'),'init_bytes',pg_relation_size(ic.oid,'init'),'table_bytes',pg_table_size(ic.oid),'indexes_bytes',pg_indexes_size(ic.oid),'total_bytes',pg_total_relation_size(ic.oid)),'activity',json_build_object('idx_scan',st.idx_scan,'idx_tup_read',st.idx_tup_read,'idx_tup_fetch',st.idx_tup_fetch),'name',ic.relname,'method',am.amname,'unique',i.indisunique,'primary',i.indisprimary,'valid',i.indisvalid,'enabled',i.indisready,'nulls_not_distinct',{nulls},'_definition',pg_get_indexdef(i.indexrelid),'_predicate',pg_get_expr(i.indpred,i.indrelid),'position',k.ord,'included',k.ord>{keys},'column',a.attname,'_expression',pg_get_indexdef(i.indexrelid,k.ord::int,true),'descending',CASE WHEN am.amname='btree' THEN (coalesce(opt.value,0)&1)<>0 END,'nulls_first',CASE WHEN am.amname='btree' THEN (coalesce(opt.value,0)&2)<>0 END,'collation',{collation_col},'operator_class',opc.opcname)::text FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_class ic ON ic.oid=i.indexrelid LEFT JOIN pg_stat_all_indexes st ON st.indexrelid=ic.oid JOIN pg_am am ON am.oid=ic.relam JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(num,ord) ON true LEFT JOIN LATERAL unnest(i.indoption) WITH ORDINALITY opt(value,ord) ON opt.ord=k.ord{collation_join} LEFT JOIN LATERAL unnest(i.indclass) WITH ORDINALITY op(value,ord) ON op.ord=k.ord LEFT JOIN pg_opclass opc ON opc.oid=op.value LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num WHERE {condition} ORDER BY 1,2,ic.relname,k.ord"
             ),
         ),
     ]
 }
-fn mysql_queries(
+#[derive(Clone, Copy, Default)]
+struct MysqlCapabilities {
     checks: bool,
-    expressions: bool,
+    generation_expression: bool,
+    enforced: bool,
+    expression: bool,
     visible: bool,
+    ignored: bool,
     literal_defaults: bool,
-    condition: &str,
-) -> Vec<(&'static str, String)> {
-    let literal_type = if literal_defaults {
+}
+fn mysql_queries(caps: MysqlCapabilities, condition: &str) -> Vec<(&'static str, String)> {
+    let literal_type = if caps.literal_defaults {
         "CASE WHEN c.extra NOT LIKE '%DEFAULT_GENERATED%' THEN c.data_type END"
     } else {
         "NULL"
     };
-    let check_join = if checks {
+    let generated = if caps.generation_expression {
+        "nullif(c.generation_expression,'')"
+    } else {
+        "NULL"
+    };
+    let check_join = if caps.checks {
         format!(
             "LEFT JOIN information_schema.check_constraints cc ON cc.constraint_schema=x.constraint_schema AND cc.constraint_name=x.constraint_name AND cc.constraint_schema IN ({condition})"
         )
     } else {
         String::new()
     };
-    let check_expr = if checks { "cc.check_clause" } else { "NULL" };
-    let expression = if expressions { "s.expression" } else { "NULL" };
-    let enabled = if visible {
+    let check_expr = if caps.checks {
+        "cc.check_clause"
+    } else {
+        "NULL"
+    };
+    let enforced_expr = if caps.enforced {
+        "CASE WHEN x.constraint_type='CHECK' THEN (x.enforced='YES') ELSE true END"
+    } else {
+        "NULL"
+    };
+    let expression = if caps.expression {
+        "s.expression"
+    } else {
+        "NULL"
+    };
+    let enabled = if caps.visible {
         "s.is_visible='YES'"
+    } else if caps.ignored {
+        "s.ignored='NO'"
     } else {
         "NULL"
     };
@@ -483,13 +540,13 @@ fn mysql_queries(
         (
             "column_properties",
             format!(
-                "SELECT c.table_schema,c.table_name,CAST(JSON_OBJECT('name',c.column_name,'_default',c.column_default,'_literal_type',{literal_type},'_generated',nullif(c.generation_expression,''),'identity',CASE WHEN c.extra LIKE '%auto_increment%' THEN 'by_default' ELSE NULL END,'comment',nullif(c.column_comment,'')) AS CHAR) FROM information_schema.columns c WHERE c.table_schema IN ({condition}) ORDER BY 1,2,c.ordinal_position"
+                "SELECT c.table_schema,c.table_name,CAST(JSON_OBJECT('name',c.column_name,'_default',c.column_default,'default_is_null',(c.column_default IS NULL),'_literal_type',{literal_type},'_generated',{generated},'identity',CASE WHEN c.extra LIKE '%auto_increment%' THEN 'by_default' ELSE NULL END,'comment',nullif(c.column_comment,'')) AS CHAR) FROM information_schema.columns c WHERE c.table_schema IN ({condition}) ORDER BY 1,2,c.ordinal_position"
             ),
         ),
         (
             "constraints",
             format!(
-                "SELECT x.table_schema,x.table_name,CAST(JSON_OBJECT('name',x.constraint_name,'kind',CASE x.constraint_type WHEN 'PRIMARY KEY' THEN 'p' WHEN 'UNIQUE' THEN 'u' WHEN 'FOREIGN KEY' THEN 'f' WHEN 'CHECK' THEN 'c' END,'backing_index',CASE WHEN x.constraint_type IN ('PRIMARY KEY','UNIQUE') THEN x.constraint_name ELSE rc.unique_constraint_name END,'_definition',{check_expr},'position',k.ordinal_position,'column',k.column_name,'referenced_schema',k.referenced_table_schema,'referenced_table',k.referenced_table_name,'referenced_column',k.referenced_column_name,'on_update',rc.update_rule,'on_delete',rc.delete_rule,'match_type',rc.match_option) AS CHAR) FROM information_schema.table_constraints x LEFT JOIN information_schema.key_column_usage k ON k.constraint_schema=x.constraint_schema AND k.table_schema=x.table_schema AND k.table_name=x.table_name AND k.constraint_name=x.constraint_name AND k.constraint_schema IN ({condition}) AND k.table_schema IN ({condition}) LEFT JOIN information_schema.referential_constraints rc ON rc.constraint_schema=x.constraint_schema AND rc.table_name=x.table_name AND rc.constraint_name=x.constraint_name AND rc.constraint_schema IN ({condition}) {check_join} WHERE x.table_schema IN ({condition}) AND x.constraint_type IN ('PRIMARY KEY','UNIQUE','FOREIGN KEY','CHECK') ORDER BY 1,2,x.constraint_name,k.ordinal_position"
+                "SELECT x.table_schema,x.table_name,CAST(JSON_OBJECT('name',x.constraint_name,'kind',CASE x.constraint_type WHEN 'PRIMARY KEY' THEN 'p' WHEN 'UNIQUE' THEN 'u' WHEN 'FOREIGN KEY' THEN 'f' WHEN 'CHECK' THEN 'c' END,'backing_index',CASE WHEN x.constraint_type IN ('PRIMARY KEY','UNIQUE') THEN x.constraint_name ELSE rc.unique_constraint_name END,'enforced',{enforced_expr},'_definition',{check_expr},'position',k.ordinal_position,'column',k.column_name,'referenced_schema',k.referenced_table_schema,'referenced_table',k.referenced_table_name,'referenced_column',k.referenced_column_name,'on_update',rc.update_rule,'on_delete',rc.delete_rule,'match_type',rc.match_option) AS CHAR) FROM information_schema.table_constraints x LEFT JOIN information_schema.key_column_usage k ON k.constraint_schema=x.constraint_schema AND k.table_schema=x.table_schema AND k.table_name=x.table_name AND k.constraint_name=x.constraint_name AND k.constraint_schema IN ({condition}) AND k.table_schema IN ({condition}) LEFT JOIN information_schema.referential_constraints rc ON rc.constraint_schema=x.constraint_schema AND rc.table_name=x.table_name AND rc.constraint_name=x.constraint_name AND rc.constraint_schema IN ({condition}) {check_join} WHERE x.table_schema IN ({condition}) AND x.constraint_type IN ('PRIMARY KEY','UNIQUE','FOREIGN KEY','CHECK') ORDER BY 1,2,x.constraint_name,k.ordinal_position"
             ),
         ),
         (
@@ -545,7 +602,7 @@ pub(super) fn capture(
             ),
         )
     } else {
-        let capability = "SELECT upper(table_name),upper(column_name) FROM information_schema.columns WHERE table_schema='information_schema' AND upper(table_name) IN ('CHECK_CONSTRAINTS','STATISTICS')";
+        let capability = "SELECT upper(table_name),upper(column_name) FROM information_schema.columns WHERE table_schema='information_schema' AND upper(table_name) IN ('COLUMNS','CHECK_CONSTRAINTS','TABLE_CONSTRAINTS','STATISTICS')";
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT * FROM mysql_query({}, {})",
@@ -554,21 +611,22 @@ pub(super) fn capture(
             ))
             .map_err(engine_error)?;
         let mut r = stmt.query([]).map_err(engine_error)?;
-        let (mut expression, mut visible) = (false, false);
+        let mut caps = MysqlCapabilities {
+            literal_defaults: version.starts_with("5.7.") || version.starts_with("8."),
+            ..MysqlCapabilities::default()
+        };
         while let Some(row) = r.next().map_err(engine_error)? {
             let table = metadata_text(row, 0)?;
             let col = metadata_text(row, 1)?;
             mysql_checks |= table == "CHECK_CONSTRAINTS";
-            expression |= table == "STATISTICS" && col == "EXPRESSION";
-            visible |= table == "STATISTICS" && col == "IS_VISIBLE";
+            caps.checks |= table == "CHECK_CONSTRAINTS";
+            caps.generation_expression |= table == "COLUMNS" && col == "GENERATION_EXPRESSION";
+            caps.enforced |= table == "TABLE_CONSTRAINTS" && col == "ENFORCED";
+            caps.expression |= table == "STATISTICS" && col == "EXPRESSION";
+            caps.visible |= table == "STATISTICS" && col == "IS_VISIBLE";
+            caps.ignored |= table == "STATISTICS" && col == "IGNORED";
         }
-        mysql_queries(
-            mysql_checks,
-            expression,
-            visible,
-            version.starts_with("5.7.") || version.starts_with("8."),
-            &scope,
-        )
+        mysql_queries(caps, &scope)
     };
     for (category, sql) in queries {
         let result = rows(conn, source, &sql, budget)
@@ -1819,7 +1877,11 @@ mod tests {
             ("decimal", "-123.4500", "-123.4500"),
             ("int", "0", "0"),
         ] {
-            let e = mysql_default(&json!({"_literal_type":typ,"_default":value})).unwrap();
+            let e = mysql_default(
+                &json!({"_literal_type":typ,"_default":value}),
+                DataSourceKind::Mysql,
+            )
+            .unwrap();
             assert_eq!(e.source_text, value);
             assert_eq!(e.pg_text.as_deref(), Some(pg));
         }
@@ -1831,13 +1893,22 @@ mod tests {
             ("", "(uuid())"),
         ] {
             assert!(
-                mysql_default(&json!({"_literal_type":typ,"_default":value}))
-                    .unwrap()
-                    .pg_text
-                    .is_none()
+                mysql_default(
+                    &json!({"_literal_type":typ,"_default":value}),
+                    DataSourceKind::Mysql
+                )
+                .unwrap()
+                .pg_text
+                .is_none()
             );
         }
-        assert!(mysql_default(&json!({"_literal_type":"varchar","_default":null})).is_none());
+        assert!(
+            mysql_default(
+                &json!({"_literal_type":"varchar","_default":null}),
+                DataSourceKind::Mysql
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1974,7 +2045,18 @@ mod tests {
 
     #[test]
     fn mysql_constraint_query_pushes_schema_scope_into_left_joins() {
-        let with_checks = mysql_queries(true, true, true, true, "'app','erp'");
+        let with_checks = mysql_queries(
+            MysqlCapabilities {
+                checks: true,
+                generation_expression: true,
+                enforced: true,
+                expression: true,
+                visible: true,
+                ignored: false,
+                literal_defaults: true,
+            },
+            "'app','erp'",
+        );
         let constraints_with_checks = &with_checks
             .iter()
             .find(|(k, _)| *k == "constraints")
@@ -1989,8 +2071,13 @@ mod tests {
         assert!(constraints_with_checks.contains(
             "LEFT JOIN information_schema.check_constraints cc ON cc.constraint_schema=x.constraint_schema AND cc.constraint_name=x.constraint_name AND cc.constraint_schema IN ('app','erp')"
         ));
+        assert!(
+            constraints_with_checks.contains(
+                "CASE WHEN x.constraint_type='CHECK' THEN (x.enforced='YES') ELSE true END"
+            )
+        );
 
-        let without_checks = mysql_queries(false, false, false, false, "'app','erp'");
+        let without_checks = mysql_queries(MysqlCapabilities::default(), "'app','erp'");
         let constraints_without_checks = &without_checks
             .iter()
             .find(|(k, _)| *k == "constraints")
@@ -1999,5 +2086,81 @@ mod tests {
         assert!(!constraints_without_checks.contains("check_constraints"));
         assert!(constraints_without_checks.contains("AND k.constraint_schema IN ('app','erp')"));
         assert!(constraints_without_checks.contains("AND rc.constraint_schema IN ('app','erp')"));
+        let cols_without_gen = &without_checks
+            .iter()
+            .find(|(k, _)| *k == "column_properties")
+            .unwrap()
+            .1;
+        assert!(!cols_without_gen.contains("c.generation_expression"));
+        assert!(cols_without_gen.contains("'default_is_null',(c.column_default IS NULL)"));
+
+        let mariadb_caps = mysql_queries(
+            MysqlCapabilities {
+                checks: true,
+                ignored: true,
+                ..MysqlCapabilities::default()
+            },
+            "'app'",
+        );
+        let mariadb_idx = &mariadb_caps
+            .iter()
+            .find(|(k, _)| *k == "indexes")
+            .unwrap()
+            .1;
+        assert!(mariadb_idx.contains("s.ignored='NO'"));
+    }
+
+    #[test]
+    fn mariadb_bare_null_default_is_suppressed_while_literal_survives() {
+        let bare = serde_json::json!({
+            "_default": "NULL",
+            "default_is_null": 0,
+            "_literal_type": "varchar",
+        });
+        assert!(mysql_default(&bare, DataSourceKind::Mariadb).is_none());
+        let quoted = serde_json::json!({
+            "_default": "'NULL'",
+            "default_is_null": 0,
+            "_literal_type": "varchar",
+        });
+        assert_eq!(
+            mysql_default(&quoted, DataSourceKind::Mariadb)
+                .unwrap()
+                .source_text,
+            "'NULL'"
+        );
+        assert_eq!(
+            mysql_default(&bare, DataSourceKind::Mysql)
+                .unwrap()
+                .source_text,
+            "NULL"
+        );
+    }
+
+    #[test]
+    fn pg_queries_guard_legacy_greenplum_columns() {
+        let gp = pg_queries(80323, "true");
+        let stats = &gp.iter().find(|(k, _)| *k == "statistics").unwrap().1;
+        let col_stats = &gp
+            .iter()
+            .find(|(k, _)| *k == "column_statistics")
+            .unwrap()
+            .1;
+        let idxs = &gp.iter().find(|(k, _)| *k == "indexes").unwrap().1;
+        assert!(!stats.contains("c.relallvisible"));
+        assert!(!col_stats.contains("s.inherited"));
+        assert!(!idxs.contains("pg_collation"));
+
+        let gp6 = pg_queries(90426, "true");
+        let gp6_stats = &gp6.iter().find(|(k, _)| *k == "statistics").unwrap().1;
+        let gp6_col_stats = &gp6
+            .iter()
+            .find(|(k, _)| *k == "column_statistics")
+            .unwrap()
+            .1;
+        let gp6_idxs = &gp6.iter().find(|(k, _)| *k == "indexes").unwrap().1;
+        assert!(gp6_stats.contains("c.relallvisible"));
+        assert!(!gp6_col_stats.contains("s.inherited"));
+        assert!(gp6_idxs.contains("pg_collation"));
     }
 }

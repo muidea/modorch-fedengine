@@ -44,15 +44,35 @@ pub(super) fn resolve_remote_database(conn: &Connection, plan: &GuardedDdlPlan) 
             "SELECT db FROM oracle_query({}, 'SELECT SYS_CONTEXT(''USERENV'',''DB_NAME'') AS db FROM DUAL')",
             quote_literal(&plan.catalog)
         )),
+        DataSourceKind::Db2 => Some(format!(
+            "SELECT db FROM odbc_query({}, 'SELECT CURRENT SERVER AS db FROM SYSIBM.SYSDUMMY1')",
+            quote_literal(&plan.catalog)
+        )),
+        DataSourceKind::Dameng => Some(format!(
+            "SELECT db FROM odbc_query({}, 'SELECT NAME AS db FROM V$DATABASE')",
+            quote_literal(&plan.catalog)
+        )),
+        DataSourceKind::Hana => Some(format!(
+            "SELECT db FROM odbc_query({}, 'SELECT DATABASE_NAME AS db FROM M_DATABASE')",
+            quote_literal(&plan.catalog)
+        )),
         _ => None,
     };
     if let Some(q) = query
         && let Ok(db) = conn.query_row(&q, [], |row| row.get::<_, String>(0))
-        && !db.is_empty()
     {
-        return db;
+        let trimmed = db.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
     }
-    plan.database.clone()
+    if !plan.database.is_empty() {
+        plan.database.clone()
+    } else if plan.kind.is_mysql_family() {
+        plan.schema.clone()
+    } else {
+        String::new()
+    }
 }
 
 pub(super) fn build_guarded_ddl_sql(
@@ -357,6 +377,7 @@ fn has_source_diagnostics(conn: &Connection, fn_name: &str) -> bool {
 
 fn validate_capabilities_document(
     kind: DataSourceKind,
+    expected_db: &str,
     state: &str,
     stage: &str,
     document: &str,
@@ -374,12 +395,97 @@ fn validate_capabilities_document(
             format!("DDL capabilities check failed at stage {stage}"),
         ));
     }
+    let doc: serde_json::Value = match serde_json::from_str::<serde_json::Value>(document) {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => {
+            tracing::warn!(?kind, %stage, "DDL capabilities document is not a JSON object");
+            return Err(EngineError::unsupported(
+                "invalid DDL capabilities document",
+            ));
+        }
+        Err(err) => {
+            tracing::warn!(?kind, %stage, %err, "failed to decode DDL capabilities document");
+            return Err(EngineError::unsupported(
+                "invalid DDL capabilities document",
+            ));
+        }
+    };
+    let get_str = |key: &str| doc.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    if doc.get("contract_version").and_then(|v| v.as_i64()) != Some(1) {
+        tracing::warn!(?kind, %stage, "unexpected DDL capability contract_version");
+        return Err(EngineError::unsupported(
+            "incompatible DDL capabilities contract version",
+        ));
+    }
+    if get_str("source_version").is_empty() {
+        tracing::warn!(?kind, %stage, "DDL capabilities document missing source_version");
+        return Err(EngineError::unsupported(
+            "DDL capabilities document missing source_version",
+        ));
+    }
+    let observed_db = get_str("database");
+    if observed_db.is_empty() {
+        tracing::warn!(?kind, %stage, "DDL capabilities document missing database identity");
+        return Err(EngineError::unsupported(
+            "DDL capabilities document missing database identity",
+        ));
+    }
+    if !expected_db.is_empty() && !matches!(kind, DataSourceKind::Dameng | DataSourceKind::Hana) {
+        let matches_db = if matches!(
+            kind,
+            DataSourceKind::Oracle | DataSourceKind::Db2 | DataSourceKind::Kingbasees
+        ) {
+            observed_db.eq_ignore_ascii_case(expected_db)
+        } else {
+            observed_db == expected_db
+        };
+        if !matches_db {
+            tracing::warn!(
+                ?kind,
+                expected_db,
+                observed_db,
+                "DDL capabilities document database mismatch"
+            );
+            return Err(EngineError::unsupported(
+                "DDL capabilities document database identity mismatch",
+            ));
+        }
+    }
+    let db_ident = get_str("database_identity");
+    let srv_ident = get_str("server_identity");
+    let ident_ok = if kind.is_postgres_family() {
+        !db_ident.is_empty()
+    } else if kind.is_mysql_family() {
+        !srv_ident.is_empty()
+    } else {
+        !db_ident.is_empty() && !srv_ident.is_empty()
+    };
+    if !ident_ok {
+        tracing::warn!(?kind, %stage, "DDL capabilities document missing instance identity");
+        return Err(EngineError::unsupported(
+            "DDL capabilities document missing instance identity",
+        ));
+    }
+    if let Some(ns_present) = doc.get("namespace_present").and_then(|v| v.as_bool()) {
+        let ns_ident = get_str("namespace_identity");
+        let ns_ok = if kind.is_mysql_family() {
+            ns_ident.is_empty()
+        } else {
+            ns_present != ns_ident.is_empty()
+        };
+        if !ns_ok {
+            tracing::warn!(?kind, %stage, "DDL capabilities document has inconsistent namespace identity");
+            return Err(EngineError::unsupported(
+                "DDL capabilities document namespace identity mismatch",
+            ));
+        }
+    }
+    if doc.get("source_read_only").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(EngineError::new("25006", "data source is read-only"));
+    }
     if !kind.is_postgres_family()
         && !kind.is_mysql_family()
-        && serde_json::from_str::<serde_json::Value>(document)
-            .ok()
-            .and_then(|v| v.get("executor_available").and_then(|b| b.as_bool()))
-            == Some(false)
+        && doc.get("executor_available").and_then(|b| b.as_bool()) == Some(false)
     {
         return Err(EngineError::unsupported(
             "DDL executor is not available for this database version",
@@ -417,7 +523,50 @@ fn check_ddl_capabilities(conn: &Connection, plan: &GuardedDdlPlan) -> Result<()
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .map_err(engine_error)?;
-    validate_capabilities_document(plan.kind, &state, &stage, &document)
+    validate_capabilities_document(plan.kind, &plan.database, &state, &stage, &document)
+}
+
+fn map_ddl_status_failure(status: &str, state: &str, stage: &str, source_err: &str) -> EngineError {
+    let unknown = !matches!(status, "CONFIRMED_NOT_EXECUTED" | "CONFIRMED_ROLLED_BACK");
+    let parsed = decode_source_error(source_err).ok().flatten();
+    let explicit_state = (!state.is_empty()).then(|| crate::error::map_sqlstate(state));
+    let sqlstate = if let Some(explicit) = explicit_state.filter(|s| *s != "XX000")
+        && (status == "CONFIRMED_NOT_EXECUTED" || unknown)
+    {
+        let source_mapped = normalized_mutation_source_state(parsed.as_ref(), explicit);
+        if matches!(explicit, "0A000" | "25006" | "42501") || source_mapped == "XX000" {
+            explicit
+        } else {
+            source_mapped
+        }
+    } else {
+        normalized_mutation_source_state(
+            parsed.as_ref(),
+            if state.is_empty() { "XX000" } else { state },
+        )
+    };
+    let default_msg = if status == "CONFIRMED_NOT_EXECUTED" {
+        match sqlstate {
+            "0A000" => "DDL operation is not supported by this data source",
+            "25006" => "write operations are disabled or data source is read-only",
+            "42501" => "source denied the requested DDL operation",
+            _ => "guarded DDL did not execute",
+        }
+    } else {
+        "guarded DDL did not confirm commit"
+    };
+    let detail = parsed
+        .as_ref()
+        .map(|s| s.message.as_str())
+        .filter(|m| !m.is_empty())
+        .unwrap_or(default_msg);
+    let msg = if stage.is_empty() {
+        detail.to_string()
+    } else {
+        format!("{detail} (stage: {stage})")
+    };
+    let err = EngineError::new(sqlstate, msg);
+    if unknown { err.unknown() } else { err }
 }
 
 pub(super) struct DdlExecEnv<'a> {
@@ -437,6 +586,12 @@ pub(super) fn execute(
     let c = env.config;
     let registry = env.registry;
     let metrics = env.metrics;
+    if !c.write_enabled {
+        return Err(EngineError::new(
+            "25006",
+            "write operations are disabled; server is in read-only mode",
+        ));
+    }
     let _ = output.metadata.take().unwrap().send(Ok(Metadata {
         columns: vec![],
         parameters: param_types.to_vec(),
@@ -507,22 +662,7 @@ pub(super) fn execute(
     record_ddl_finish(conn, &op_id, &status, &state, &stage, warnings, &source_err);
 
     if status != "COMMITTED" {
-        let unknown = !matches!(
-            status.as_str(),
-            "CONFIRMED_NOT_EXECUTED" | "CONFIRMED_ROLLED_BACK"
-        );
-        let parsed = decode_source_error(&source_err).ok().flatten();
-        let sqlstate = normalized_mutation_source_state(
-            parsed.as_ref(),
-            if state.is_empty() { "XX000" } else { &state },
-        );
-        let detail = parsed
-            .as_ref()
-            .map(|s| s.message.as_str())
-            .filter(|m| !m.is_empty())
-            .unwrap_or("guarded DDL did not confirm commit");
-        let err = EngineError::new(sqlstate, format!("{detail} (stage: {stage})"));
-        return Err(if unknown { err.unknown() } else { err });
+        return Err(map_ddl_status_failure(&status, &state, &stage, &source_err));
     }
 
     if let Some(source) = &r.ddl_source {
@@ -739,35 +879,34 @@ mod tests {
         assert!(sql_v6.contains(", conditional := true)"), "{sql_v6}");
 
         // validate_capabilities_document rejects Sqlserver executor_available:false while allowing PG/MySQL legacy JSON
+        let full_exec_false = r#"{"contract_version":1,"source_version":"1.0","database":"db1","database_identity":"id1","server_identity":"srv1","executor_available":false}"#;
         assert!(
             validate_capabilities_document(
                 DataSourceKind::Sqlserver,
+                "db1",
                 "",
                 "",
-                r#"{"contract_version":1,"executor_available":false}"#
+                full_exec_false
             )
             .is_err()
         );
         assert!(
             validate_capabilities_document(
                 DataSourceKind::Postgres,
+                "db1",
                 "",
                 "",
-                r#"{"contract_version":1,"executor_available":false}"#
+                full_exec_false
             )
             .is_ok()
         );
         assert!(
-            validate_capabilities_document(
-                DataSourceKind::Mysql,
-                "",
-                "",
-                r#"{"contract_version":1,"executor_available":false}"#
-            )
-            .is_ok()
+            validate_capabilities_document(DataSourceKind::Mysql, "db1", "", "", full_exec_false)
+                .is_ok()
         );
         let gp_err = validate_capabilities_document(
             DataSourceKind::Greenplum,
+            "db1",
             "0A000",
             "source_capability",
             "",
@@ -894,5 +1033,93 @@ mod tests {
             .unwrap();
         assert_eq!(status, "COMMITTED");
         assert_eq!(target, "public.items");
+
+        let unsupported = map_ddl_status_failure(
+            "CONFIRMED_NOT_EXECUTED",
+            "0A000",
+            "source_capability",
+            r#"{"product":"mysql","state":"HY000","code":"","message":""}"#,
+        );
+        assert_eq!(unsupported.sqlstate, "0A000");
+        assert!(!unsupported.outcome_unknown);
+        assert!(unsupported.message.contains("not supported"));
+
+        let ro = map_ddl_status_failure("CONFIRMED_NOT_EXECUTED", "25006", "source_preflight", "");
+        assert_eq!(ro.sqlstate, "25006");
+        assert!(ro.message.contains("read-only"));
+
+        let unknown =
+            map_ddl_status_failure("COMMIT_STATUS_UNKNOWN", "08006", "source_execute", "");
+        assert_eq!(unknown.sqlstate, "08006");
+        assert!(unknown.outcome_unknown);
+
+        // Capability identity & read-only checks.
+        let cap_base = serde_json::json!({
+            "contract_version": 1,
+            "source_version": "16.1",
+            "database": "CRMDB",
+            "database_identity": "db-1",
+            "server_identity": "srv-1",
+            "namespace_present": true,
+            "namespace_identity": "ns-1",
+            "source_read_only": false,
+            "executor_available": true
+        });
+        validate_capabilities_document(
+            DataSourceKind::Oracle,
+            "crmdb",
+            "",
+            "source_capability",
+            &cap_base.to_string(),
+        )
+        .unwrap();
+        validate_capabilities_document(
+            DataSourceKind::Db2,
+            "crmdb",
+            "",
+            "source_capability",
+            &cap_base.to_string(),
+        )
+        .unwrap();
+        validate_capabilities_document(
+            DataSourceKind::Kingbasees,
+            "crmdb",
+            "",
+            "source_capability",
+            &cap_base.to_string(),
+        )
+        .unwrap();
+        validate_capabilities_document(
+            DataSourceKind::Dameng,
+            "other_label",
+            "",
+            "source_capability",
+            &cap_base.to_string(),
+        )
+        .unwrap();
+        assert!(
+            validate_capabilities_document(
+                DataSourceKind::Postgres,
+                "crmdb",
+                "",
+                "source_capability",
+                &cap_base.to_string(),
+            )
+            .is_err()
+        );
+        let mut ro_cap = cap_base.clone();
+        ro_cap["source_read_only"] = serde_json::Value::Bool(true);
+        assert_eq!(
+            validate_capabilities_document(
+                DataSourceKind::Oracle,
+                "crmdb",
+                "",
+                "source_capability",
+                &ro_cap.to_string(),
+            )
+            .unwrap_err()
+            .sqlstate,
+            "25006"
+        );
     }
 }

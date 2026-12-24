@@ -401,19 +401,26 @@ fn attnums(object: &CatalogObject, names: &[String]) -> Option<Vec<i16>> {
         .collect()
 }
 pub(super) fn publish(conn: &Connection, snapshot: &CatalogSnapshot, alias: &str) -> Result<()> {
-    let _memory = crate::memory::Stage::new("source_projection");
-    let started = std::time::Instant::now();
-    let id = &snapshot.id;
     let exists: i64 = conn
         .query_row(
             "SELECT count(*) FROM _fedengine.metadata_projection_state WHERE snapshot_id=?",
-            [id],
+            [&snapshot.id],
             |r| r.get(0),
         )
         .map_err(engine_error)?;
     if exists != 0 {
         return Ok(());
     }
+    publish_body(conn, snapshot, alias)
+}
+pub(super) fn replace(conn: &Connection, snapshot: &CatalogSnapshot, alias: &str) -> Result<()> {
+    remove_data(conn, &snapshot.id)?;
+    publish_body(conn, snapshot, alias)
+}
+fn publish_body(conn: &Connection, snapshot: &CatalogSnapshot, alias: &str) -> Result<()> {
+    let _memory = crate::memory::Stage::new("source_projection");
+    let started = std::time::Instant::now();
+    let id = &snapshot.id;
     {
         // Bulk append under the same publication transaction as the public catalogs.
         let mut appender = conn
@@ -960,14 +967,14 @@ pub(super) fn publish(conn: &Connection, snapshot: &CatalogSnapshot, alias: &str
     }
     insert(conn, rows)?;
     conn.execute(
-        "INSERT INTO _fedengine.metadata_projection_state VALUES (?)",
+        "INSERT INTO _fedengine.metadata_projection_state VALUES (?) ON CONFLICT(snapshot_id) DO NOTHING",
         [id],
     )
     .map_err(engine_error)?;
     tracing::debug!(snapshot=%id, objects=snapshot.objects.len(), elapsed_ms=started.elapsed().as_secs_f64()*1000., "catalog local projection finished");
     Ok(())
 }
-pub(super) fn remove(conn: &Connection, id: &str) -> Result<()> {
+fn remove_data(conn: &Connection, id: &str) -> Result<()> {
     conn.execute(
         "DELETE FROM _fedengine.metadata_relation_statistics WHERE snapshot_id=?",
         [id],
@@ -993,6 +1000,10 @@ pub(super) fn remove(conn: &Connection, id: &str) -> Result<()> {
         [id],
     )
     .map_err(engine_error)?;
+    Ok(())
+}
+pub(super) fn remove(conn: &Connection, id: &str) -> Result<()> {
+    remove_data(conn, id)?;
     conn.execute(
         "DELETE FROM _fedengine.metadata_projection_state WHERE snapshot_id=?",
         [id],

@@ -134,6 +134,8 @@ fn yes() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub write_enabled: bool,
     pub application: ApplicationConfig,
     pub pgwire: PgwireConfig,
     pub duckdb: DuckdbConfig,
@@ -309,9 +311,38 @@ impl Config {
     /// embedded hosts should resolve them explicitly before Bundle registration.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let text = std::fs::read_to_string(path).map_err(|e| EngineError::config(e.to_string()))?;
-        let config: Self = toml::from_str(&text).map_err(|e| EngineError::config(e.to_string()))?;
+        let mut config: Self =
+            toml::from_str(&text).map_err(|e| EngineError::config(e.to_string()))?;
+        config.apply_write_enabled_env()?;
         config.validate()?;
         Ok(config)
+    }
+    pub fn apply_write_enabled_env(&mut self) -> Result<()> {
+        let raw = std::env::var("FEDENGINE_WRITE_ENABLED")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("FQE_WRITE_ENABLED")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        self.apply_write_enabled_value(raw.as_deref())
+    }
+    pub fn apply_write_enabled_value(&mut self, raw: Option<&str>) -> Result<()> {
+        let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(());
+        };
+        let normalized = raw.to_ascii_lowercase();
+        self.write_enabled = match normalized.as_str() {
+            "true" | "1" | "yes" | "on" => true,
+            "false" | "0" | "no" | "off" => false,
+            _ => {
+                return Err(EngineError::config(format!(
+                    "invalid FEDENGINE_WRITE_ENABLED/FQE_WRITE_ENABLED value: {raw:?}"
+                )));
+            }
+        };
+        Ok(())
     }
     pub fn validate(&self) -> Result<()> {
         self.validate_for_ingress(true, self.management.enabled)

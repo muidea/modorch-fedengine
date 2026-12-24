@@ -1035,8 +1035,8 @@ fn expr_type_inner(
                 | "substring" | "to_char" | "concat" | "concat_ws" | "replace" | "split_part"
                 | "regexp_replace" | "pg_typeof" => Some(PgType::Text),
                 "json_build_object" => Some(PgType::Json),
-                "now" | "current_timestamp" => Some(PgType::Timestamptz),
-                "current_date" => Some(PgType::Date),
+                "now" | "current_timestamp" | "to_timestamp" => Some(PgType::Timestamptz),
+                "current_date" | "to_date" => Some(PgType::Date),
                 "avg" => Some(PgType::Numeric),
                 "coalesce" | "nullif" | "greatest" | "least" | "sum" | "min" | "max" => {
                     if let FunctionArguments::List(list) = &f.args {
@@ -1498,6 +1498,22 @@ fn infer_expr(
                                 let exp = if idx == 1 { Some(PgType::Text) } else { None };
                                 infer_expr(expr, exp, scope, ctx)?;
                             }
+                        }
+                    }
+                    "to_date" => {
+                        for expr in arg_exprs.into_iter().flatten() {
+                            infer_expr(expr, Some(PgType::Text), scope, ctx)?;
+                        }
+                    }
+                    "to_timestamp" => {
+                        let two_arg = arg_exprs.len() == 2;
+                        for expr in arg_exprs.into_iter().flatten() {
+                            let exp = if two_arg {
+                                Some(PgType::Text)
+                            } else {
+                                Some(PgType::Float8)
+                            };
+                            infer_expr(expr, exp, scope, ctx)?;
                         }
                     }
                     "sum" | "avg" | "min" | "max" => {

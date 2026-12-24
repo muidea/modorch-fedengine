@@ -52,6 +52,20 @@ fn positional_args_mut(f: &mut Function) -> Option<&mut Vec<FunctionArg>> {
     }
 }
 
+fn positional_args_len(f: &Function) -> Option<usize> {
+    let FunctionArguments::List(l) = &f.args else {
+        return None;
+    };
+    if l.args
+        .iter()
+        .all(|a| matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Expr(_))))
+    {
+        Some(l.args.len())
+    } else {
+        None
+    }
+}
+
 fn single_expr_arg(f: &Function) -> Option<&Expr> {
     let FunctionArguments::List(l) = &f.args else {
         return None;
@@ -549,6 +563,8 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                                 unqualified_lower(&f.name).as_deref(),
                                 Some(
                                     "round"
+                                        | "to_date"
+                                        | "to_timestamp"
                                         | "sum"
                                         | "avg"
                                         | "stddev"
@@ -584,6 +600,20 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                         "json_build_object" => Some("json_build_object".into()),
                         "btrim" => Some("btrim".into()),
                         "to_char" => Some("to_char".into()),
+                        "to_date"
+                            if pg_adapter_loaded
+                                && !has_aggregate_clauses(f)
+                                && positional_args_len(f) == Some(2) =>
+                        {
+                            Some("to_date".into())
+                        }
+                        "to_timestamp"
+                            if pg_adapter_loaded
+                                && !has_aggregate_clauses(f)
+                                && positional_args_len(f) == Some(2) =>
+                        {
+                            Some("to_timestamp".into())
+                        }
                         "pg_typeof"
                             if single_expr_arg(f).is_some() && !has_aggregate_clauses(f) =>
                         {
@@ -740,6 +770,18 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                     }
                     "btrim" if !has_aggregate_clauses(f) => {
                         f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new("trim"))]);
+                    }
+                    "to_date" | "to_timestamp"
+                        if self.pg_adapter_loaded
+                            && !has_aggregate_clauses(f)
+                            && positional_args_len(f) == Some(2) =>
+                    {
+                        let target = if name == "to_date" {
+                            "pg_to_date"
+                        } else {
+                            "pg_to_timestamp"
+                        };
+                        f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(target))]);
                     }
                     "to_char" if !has_aggregate_clauses(f) => {
                         let FunctionArguments::List(l) = &mut f.args else {
@@ -972,5 +1014,20 @@ mod tests {
                 && numeric.contains("CASE WHEN"),
             "{numeric}"
         );
+    }
+
+    #[test]
+    fn rewrites_two_arg_pg_temporal_functions_preserving_one_arg_epoch() {
+        let two_arg = execution_sql_with_pg_adapter(
+            "SELECT to_date('2026-01-02', 'YYYY-MM-DD'), to_timestamp('2026-01-02 03:04:05', 'YYYY-MM-DD HH24:MI:SS'), to_timestamp(1700000000)",
+            true,
+        )
+        .unwrap();
+        assert!(two_arg.contains("pg_to_date("), "{two_arg}");
+        assert!(
+            two_arg.contains("pg_to_timestamp('2026-01-02 03:04:05'"),
+            "{two_arg}"
+        );
+        assert!(two_arg.contains("to_timestamp(1700000000)"), "{two_arg}");
     }
 }

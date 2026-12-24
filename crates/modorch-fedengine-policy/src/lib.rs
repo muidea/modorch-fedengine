@@ -285,6 +285,12 @@ pub fn authorize_with_principals(
     if !is_static_user && tenant_principal.is_none() {
         return Err(EngineError::denied("unknown principal"));
     }
+    if a.kind != Kind::Query && !config.write_enabled {
+        return Err(EngineError::new(
+            "25006",
+            "write operations are disabled; server is in read-only mode",
+        ));
+    }
     for object in &a.objects {
         let source = config
             .datasources
@@ -296,13 +302,13 @@ pub fn authorize_with_principals(
         {
             return Err(EngineError::denied("object is outside tenant namespace"));
         }
-        if a.kind != Kind::Query && source.read_only {
-            return Err(EngineError::denied("data source is read-only"));
-        }
         if a.kind != Kind::Query && source.kind == DataSourceKind::Starrocks {
             return Err(EngineError::unsupported(
                 "StarRocks data sources are read-only; writes and DDL are not enabled",
             ));
+        }
+        if a.kind != Kind::Query && source.read_only {
+            return Err(EngineError::new("25006", "data source is read-only"));
         }
         let action = if a.kind == Kind::Query
             || (a.kind == Kind::Ddl && a.primary.as_ref().is_some_and(|p| p != object))
@@ -331,8 +337,11 @@ pub fn authorize_with_principals(
         }
     }
     if a.kind == Kind::Ddl {
-        if !config.ddl.enabled || a.sources.len() != 1 {
-            return Err(EngineError::denied("DDL disabled or not single-source"));
+        if !config.ddl.enabled {
+            return Err(EngineError::new("25006", "DDL operations are disabled"));
+        }
+        if a.sources.len() != 1 {
+            return Err(EngineError::denied("DDL requires a single data source"));
         }
         let source = &a.sources.iter().next().unwrap();
         let s = config
@@ -341,7 +350,7 @@ pub fn authorize_with_principals(
             .find(|s| &s.id == *source)
             .unwrap();
         if !s.ddl_enabled {
-            return Err(EngineError::denied("source does not allow DDL"));
+            return Err(EngineError::new("25006", "source does not allow DDL"));
         }
         if a.action == "DROP_SCHEMA" && !config.ddl.allow_drop_schema {
             return Err(EngineError::denied("DROP SCHEMA is disabled"));

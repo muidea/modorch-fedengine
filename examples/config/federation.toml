@@ -2,6 +2,7 @@
 # cargo run --locked --example fedengine-test-host -- --config examples/config/federation.toml
 # Relative paths below resolve from the process working directory.
 # Production must configure TLS certificate/key and tls_required=true.
+write_enabled = true
 [application]
 name = "fedengine"
 [pgwire]

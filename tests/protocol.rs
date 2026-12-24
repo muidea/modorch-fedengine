@@ -756,6 +756,46 @@ async fn batch1_numeric_interval_point_array_guc_and_cast_contracts() {
     };
     assert_eq!(iso_row.get(0), Some("read committed"));
 
+    // Failing unnamed Parse must release any prior unnamed prepared statement.
+    let mut raw = raw_start(e.address().unwrap(), "protocol_db").await;
+    packet(&mut raw, b'P', b"\0SELECT 1::INTEGER\0\0\0").await;
+    packet(&mut raw, b'H', &[]).await;
+    assert_eq!(message(&mut raw).await.0, b'1');
+    packet(&mut raw, b'P', b"\0SELECT read_text('/etc/passwd')\0\0\0").await;
+    packet(&mut raw, b'S', &[]).await;
+    let mut parse_err = Vec::new();
+    loop {
+        let (kind, body) = message(&mut raw).await;
+        if kind == b'E' {
+            parse_err.push(String::from_utf8_lossy(&body).into_owned());
+        }
+        if kind == b'Z' {
+            break;
+        }
+    }
+    assert!(
+        parse_err.iter().any(|m| m.contains("42501")),
+        "expected failing Parse error, got {parse_err:?}"
+    );
+    packet(&mut raw, b'D', b"S\0").await;
+    packet(&mut raw, b'S', &[]).await;
+    let mut states = Vec::new();
+    loop {
+        let (kind, body) = message(&mut raw).await;
+        if kind == b'E' {
+            let text = String::from_utf8_lossy(&body);
+            states.push(text.into_owned());
+        }
+        if kind == b'Z' {
+            break;
+        }
+    }
+    assert!(
+        states.iter().any(|m| m.contains("26000")),
+        "expected invalid_sql_statement_name after cleared unnamed Parse, got {states:?}"
+    );
+    drop(raw);
+
     drop(c);
     t.await.unwrap();
     e.shutdown().await.unwrap();

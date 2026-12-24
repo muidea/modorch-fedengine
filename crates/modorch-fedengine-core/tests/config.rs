@@ -289,3 +289,19 @@ fn resolve_secret_enforces_namespace_directory_and_rejects_symlink_escape() {
     assert!(resolve_secret("file:t001/escape", dir, Some("t001")).is_err());
     assert!(resolve_secret("ENV_VAR", dir, Some("t001")).is_err());
 }
+
+#[test]
+fn write_enabled_defaults_off_and_validates_env_overrides() {
+    let default_cfg = Config::load("../../config/application.toml").unwrap();
+    assert!(!default_cfg.write_enabled);
+
+    let mut cfg = configuration();
+    assert!(cfg.write_enabled);
+    cfg.apply_write_enabled_value(Some("false")).unwrap();
+    assert!(!cfg.write_enabled);
+    cfg.apply_write_enabled_value(Some("ON")).unwrap();
+    assert!(cfg.write_enabled);
+    cfg.apply_write_enabled_value(None).unwrap();
+    assert!(cfg.write_enabled);
+    assert!(cfg.apply_write_enabled_value(Some("invalid_bool")).is_err());
+}

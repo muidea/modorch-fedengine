@@ -1,4 +1,6 @@
-use crate::error::{engine_error, framework_error, fw};
+use crate::error::{
+    check_not_invalidated, engine_error, framework_error, fw, observe_duckdb_error,
+};
 use duckdb::{Connection, OptionalExt, appender_params_from_iter, params};
 use modorch::prelude::*;
 use modorch_fedengine_contract::*;
@@ -6,7 +8,7 @@ use modorch_fedengine_core::*;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -101,9 +103,17 @@ fn relation_names(conn: &Connection, snapshot: &str) -> Result<BTreeSet<(String,
 
 pub(super) struct DuckdbStore {
     pub root: Arc<Mutex<crate::instance::RootConnection>>,
+    pub fatal_invalidated: Arc<AtomicBool>,
     pub tasks: TaskScheduler,
     pub writer: Arc<AsyncMutex<()>>,
     pub views: Arc<Mutex<CatalogViews>>,
+}
+fn observe_conn_if_invalidated(conn: &Connection, fatal: &AtomicBool, err: &EngineError, op: &str) {
+    if err.sqlstate == "XX000"
+        && let Err(probe) = conn.query_row("SELECT 1", [], |_| Ok(()))
+    {
+        let _ = observe_duckdb_error(probe, fatal, op);
+    }
 }
 #[async_trait]
 impl ManagementStore for DuckdbStore {
@@ -113,8 +123,10 @@ impl ManagementStore for DuckdbStore {
         update: ManagementUpdate,
         ownership: Box<dyn Send>,
     ) -> Result<Box<dyn PreparedPublication>> {
+        check_not_invalidated(&self.fatal_invalidated)?;
         let writer = self.writer.clone().lock_owned().await;
         let root = self.root.clone();
+        let fatal = self.fatal_invalidated.clone();
         let tasks = self.tasks.clone();
         let started = std::time::Instant::now();
         let views = self.views.clone();
@@ -123,14 +135,14 @@ impl ManagementStore for DuckdbStore {
                 let conn = root
                     .lock()
                     .unwrap()
-                    .try_clone()
-                    .map_err(engine_error)
+                    .clone_checked("prepare_publication")
                     .map_err(fw)?;
                 Ok((|| -> Result<Box<dyn PreparedPublication>> {
                     conn.execute_batch("BEGIN TRANSACTION")
-                        .map_err(engine_error)?;
+                        .map_err(|e| observe_duckdb_error(e, &fatal, "prepare_begin"))?;
                     let result = prepare_changes(&conn, &incarnation, update);
                     if let Err(error) = result {
+                        observe_conn_if_invalidated(&conn, &fatal, &error, "prepare_changes");
                         let _ = conn.execute_batch("ROLLBACK");
                         return Err(error);
                     }
@@ -164,6 +176,7 @@ impl ManagementStore for DuckdbStore {
                         names,
                         views,
                         conn,
+                        fatal_invalidated: fatal,
                         tasks,
                         _writer: writer,
                         _ownership: ownership,
@@ -184,6 +197,7 @@ impl ManagementStore for DuckdbStore {
         static_users: std::collections::BTreeSet<String>,
         ownership: Box<dyn Send>,
     ) -> Result<VirtualDatabaseReceipt> {
+        check_not_invalidated(&self.fatal_invalidated)?;
         // Keep lock order instance barrier -> writer -> transaction. Cancellation of the
         // waiter must never release the barrier while the blocking worker is committing.
         let permit = self.writer.clone().try_lock_owned().map_err(|_| {
@@ -193,6 +207,7 @@ impl ManagementStore for DuckdbStore {
             )
         })?;
         let root = self.root.clone();
+        let fatal = self.fatal_invalidated.clone();
         let views = self.views.clone();
         self.tasks
             .spawn_blocking_io(move |_| {
@@ -201,11 +216,13 @@ impl ManagementStore for DuckdbStore {
                 let conn = root
                     .lock()
                     .unwrap()
-                    .try_clone()
-                    .map_err(engine_error)
+                    .clone_checked("virtual_database_mutation")
                     .map_err(fw)?;
                 let result =
                     crate::virtuals::mutate(&conn, mutation, key, expected_namespace, static_users);
+                if let Err(ref error) = result {
+                    observe_conn_if_invalidated(&conn, &fatal, error, "virtual_database_mutation");
+                }
                 if result.is_ok() {
                     views.lock().unwrap().heads = Some(read_headers(&conn).map_err(fw)?);
                 }
@@ -222,6 +239,7 @@ impl ManagementStore for DuckdbStore {
         static_users: std::collections::BTreeSet<String>,
         ownership: Box<dyn Send>,
     ) -> Result<TenantPrincipalReceipt> {
+        check_not_invalidated(&self.fatal_invalidated)?;
         let permit = self.writer.clone().try_lock_owned().map_err(|_| {
             EngineError::new(
                 "55P03",
@@ -229,6 +247,7 @@ impl ManagementStore for DuckdbStore {
             )
         })?;
         let root = self.root.clone();
+        let fatal = self.fatal_invalidated.clone();
         let views = self.views.clone();
         self.tasks
             .spawn_blocking_io(move |_| {
@@ -237,10 +256,12 @@ impl ManagementStore for DuckdbStore {
                 let conn = root
                     .lock()
                     .unwrap()
-                    .try_clone()
-                    .map_err(engine_error)
+                    .clone_checked("tenant_principal_mutation")
                     .map_err(fw)?;
                 let result = mutate_tenant_principal(&conn, mutation, &static_users);
+                if let Err(ref error) = result {
+                    observe_conn_if_invalidated(&conn, &fatal, error, "tenant_principal_mutation");
+                }
                 if result.is_ok() {
                     views.lock().unwrap().heads = Some(read_headers(&conn).map_err(fw)?);
                 }
@@ -255,6 +276,7 @@ impl ManagementStore for DuckdbStore {
         &self,
         snapshot: String,
     ) -> Result<Arc<std::collections::BTreeSet<(String, String)>>> {
+        check_not_invalidated(&self.fatal_invalidated)?;
         if let Some(names) = self.views.lock().unwrap().names(&snapshot) {
             return Ok(names);
         }
@@ -265,8 +287,7 @@ impl ManagementStore for DuckdbStore {
                 let conn = root
                     .lock()
                     .unwrap()
-                    .try_clone()
-                    .map_err(engine_error)
+                    .clone_checked("relation_names")
                     .map_err(fw)?;
                 let names = Arc::new(relation_names(&conn, &snapshot).map_err(fw)?);
                 views.lock().unwrap().insert(snapshot, names.clone());
@@ -279,6 +300,7 @@ impl ManagementStore for DuckdbStore {
     }
 
     async fn catalog_headers(&self) -> Result<CatalogHeads> {
+        check_not_invalidated(&self.fatal_invalidated)?;
         if let Some(heads) = self.views.lock().unwrap().heads.clone() {
             return Ok(heads);
         }
@@ -289,8 +311,7 @@ impl ManagementStore for DuckdbStore {
                 let conn = root
                     .lock()
                     .unwrap()
-                    .try_clone()
-                    .map_err(engine_error)
+                    .clone_checked("catalog_headers")
                     .map_err(fw)?;
                 let heads = read_headers(&conn).map_err(fw)?;
                 // A concurrent committed update may already have filled the cache.
@@ -303,14 +324,14 @@ impl ManagementStore for DuckdbStore {
             .map_err(framework_error)?
     }
     async fn directory(&self, request: DirectoryRequest) -> Result<CatalogPage> {
+        check_not_invalidated(&self.fatal_invalidated)?;
         let root = self.root.clone();
         self.tasks
             .spawn_blocking_io(move |_| {
                 let conn = root
                     .lock()
                     .unwrap()
-                    .try_clone()
-                    .map_err(engine_error)
+                    .clone_checked("directory")
                     .map_err(fw)?;
                 Ok(read_directory(&conn, &request))
             })
@@ -323,6 +344,7 @@ impl ManagementStore for DuckdbStore {
         &self,
         r: DirectorySummaryRequest,
     ) -> Result<Vec<DirectorySummary>> {
+        check_not_invalidated(&self.fatal_invalidated)?;
         if r.limit == 0 || r.limit > 1000 || r.offset > 1_000_000 || r.scopes.len() > 128 {
             return Err(EngineError::config(
                 "invalid summary pagination or scope bounds",
@@ -333,7 +355,7 @@ impl ManagementStore for DuckdbStore {
         }
         let root = self.root.clone();
         self.tasks.spawn_blocking_io(move |_| {
-            let conn = root.lock().unwrap().try_clone().map_err(engine_error).map_err(fw)?;
+            let conn = root.lock().unwrap().clone_checked("directory_summaries").map_err(fw)?;
             Ok(local_read(&conn, |conn| {
                 let selections = r.scopes.iter().enumerate().map(|(rank,scope)| {
                     let names = scope.names.as_ref().map(|names| format!(" AND object_name IN (SELECT unnest(CAST({} AS VARCHAR[])))", quote_literal(&serde_json::to_string(names).unwrap()))).unwrap_or_default();
@@ -354,15 +376,11 @@ impl ManagementStore for DuckdbStore {
     }
 
     async fn read(&self) -> Result<ManagementState> {
+        check_not_invalidated(&self.fatal_invalidated)?;
         let root = self.root.clone();
         self.tasks
             .spawn_blocking_io(move |_| {
-                let conn = root
-                    .lock()
-                    .unwrap()
-                    .try_clone()
-                    .map_err(engine_error)
-                    .map_err(fw)?;
+                let conn = root.lock().unwrap().clone_checked("read").map_err(fw)?;
                 Ok(local_read(&conn, read_heads))
             })
             .map_err(framework_error)?
@@ -371,19 +389,19 @@ impl ManagementStore for DuckdbStore {
             .map_err(framework_error)?
     }
     async fn update(&self, update: ManagementUpdate) -> Result<ManagementState> {
+        check_not_invalidated(&self.fatal_invalidated)?;
         let permit = self.writer.clone().lock_owned().await;
         let views = self.views.clone();
         let root = self.root.clone();
+        let fatal = self.fatal_invalidated.clone();
         self.tasks
             .spawn_blocking_io(move |_| {
                 let _writer = permit;
-                let conn = root
-                    .lock()
-                    .unwrap()
-                    .try_clone()
-                    .map_err(engine_error)
-                    .map_err(fw)?;
+                let conn = root.lock().unwrap().clone_checked("update").map_err(fw)?;
                 let result = metadata_transaction(&conn, update);
+                if let Err(ref error) = result {
+                    observe_conn_if_invalidated(&conn, &fatal, error, "update");
+                }
                 if result.is_ok() {
                     views.lock().unwrap().heads = Some(read_headers(&conn).map_err(fw)?);
                 }
@@ -755,9 +773,9 @@ fn prepare_changes(conn: &Connection, _incarnation: &str, update: ManagementUpda
     crate::identity::prepare_with_previous(conn, &before, &mut after, |snapshot, visit| {
         visit_objects(conn, snapshot, visit)
     })?;
-    reuse_unchanged_snapshots(conn, &before, &mut after)?;
+    let reused = reuse_unchanged_snapshots(conn, &before, &mut after)?;
     after.prune_catalogs(3);
-    write_changes(conn, &before, &after)?;
+    write_changes(conn, &before, &after, &reused)?;
     Ok(())
 }
 struct PendingPublication {
@@ -765,6 +783,7 @@ struct PendingPublication {
     names: Vec<(String, SnapshotNames)>,
     views: Arc<Mutex<CatalogViews>>,
     conn: Connection,
+    fatal_invalidated: Arc<AtomicBool>,
     tasks: TaskScheduler,
     _writer: tokio::sync::OwnedMutexGuard<()>,
     _ownership: Box<dyn Send>,
@@ -776,6 +795,7 @@ impl PreparedPublication for PendingPublication {
         ownership: Box<dyn Send>,
         published: Box<dyn FnOnce() + Send>,
     ) -> Result<()> {
+        check_not_invalidated(&self.fatal_invalidated)?;
         let tasks = self.tasks.clone();
         let barrier_started = std::time::Instant::now();
         let pending = tasks
@@ -787,7 +807,9 @@ impl PreparedPublication for PendingPublication {
                 pending
                     .conn
                     .execute_batch("COMMIT")
-                    .map_err(engine_error)
+                    .map_err(|e| {
+                        observe_duckdb_error(e, &pending.fatal_invalidated, "publication_commit")
+                    })
                     .map_err(fw)?;
                 {
                     let mut views = pending.views.lock().unwrap();
@@ -875,7 +897,7 @@ fn write_map<T: Serialize + PartialEq>(
             continue;
         }
         conn.execute(
-            &format!("INSERT OR REPLACE INTO _fedengine.{table} VALUES (?, ?)"),
+            &format!("INSERT INTO _fedengine.{table} VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload"),
             params![key, json(value)?],
         )
         .map_err(engine_error)?;
@@ -893,6 +915,7 @@ fn write_catalogs(
     conn: &Connection,
     before: &ManagementState,
     after: &ManagementState,
+    reused: &std::collections::BTreeSet<String>,
 ) -> Result<()> {
     let old_heads = before
         .catalogs
@@ -906,6 +929,9 @@ fn write_catalogs(
         .collect();
     write_map(conn, "catalog_snapshots", &old_heads, &heads)?;
     for (id, snapshot) in &after.catalogs {
+        if reused.contains(id) {
+            continue;
+        }
         if before
             .catalogs
             .get(id)
@@ -917,34 +943,57 @@ fn write_catalogs(
         if snapshot.objects.is_empty() && before.catalogs.contains_key(id) {
             continue;
         }
-        conn.execute(
-            "DELETE FROM _fedengine.catalog_objects WHERE starts_with(key,?)",
-            [format!("{id}:")],
-        )
-        .map_err(engine_error)?;
-        let mut app = conn
-            .appender_to_db("catalog_objects", "_fedengine")
+        let append_objects = |table: &str, schema: &str| -> Result<()> {
+            let mut app = conn.appender_to_db(table, schema).map_err(engine_error)?;
+            for (index, object) in snapshot.objects.iter().enumerate() {
+                use duckdb::types::Value as V;
+                app.append_row(appender_params_from_iter([
+                    V::Text(format!("{id}:{index:010}")),
+                    V::Text(id.clone()),
+                    V::Text(object.schema.clone()),
+                    V::Text(object.name.clone()),
+                    V::Text(object.object_type.clone()),
+                    object
+                        .metadata
+                        .source_id
+                        .clone()
+                        .map(V::Text)
+                        .unwrap_or(V::Null),
+                    V::Text(crate::catalog::object_definition_digest(object)),
+                    V::Blob(encode_object(id, object)?),
+                ]))
+                .map_err(engine_error)?;
+            }
+            app.flush().map_err(engine_error)
+        };
+        if before.catalogs.contains_key(id) {
+            // Upsert into existing snapshot_id without same-PK DELETE+INSERT in one transaction.
+            conn.execute_batch(
+                "CREATE OR REPLACE TEMP TABLE __fed_catalog_objects_new(\
+                 key VARCHAR, snapshot_id VARCHAR, schema_name VARCHAR, object_name VARCHAR, \
+                 object_type VARCHAR, native_id VARCHAR, fact_digest VARCHAR, payload BLOB)",
+            )
             .map_err(engine_error)?;
-        for (index, object) in snapshot.objects.iter().enumerate() {
-            use duckdb::types::Value as V;
-            app.append_row(appender_params_from_iter([
-                V::Text(format!("{id}:{index:010}")),
-                V::Text(id.clone()),
-                V::Text(object.schema.clone()),
-                V::Text(object.name.clone()),
-                V::Text(object.object_type.clone()),
-                object
-                    .metadata
-                    .source_id
-                    .clone()
-                    .map(V::Text)
-                    .unwrap_or(V::Null),
-                V::Text(crate::catalog::object_definition_digest(object)),
-                V::Blob(encode_object(id, object)?),
-            ]))
+            append_objects("__fed_catalog_objects_new", "main")?;
+            conn.execute(
+                "DELETE FROM _fedengine.catalog_objects \
+                 WHERE snapshot_id=? AND key NOT IN (SELECT key FROM __fed_catalog_objects_new)",
+                [id],
+            )
             .map_err(engine_error)?;
+            conn.execute_batch(
+                "INSERT INTO _fedengine.catalog_objects SELECT * FROM __fed_catalog_objects_new \
+                 ON CONFLICT(key) DO UPDATE SET \
+                 snapshot_id=excluded.snapshot_id, schema_name=excluded.schema_name, \
+                 object_name=excluded.object_name, object_type=excluded.object_type, \
+                 native_id=excluded.native_id, fact_digest=excluded.fact_digest, \
+                 payload=excluded.payload; \
+                 DROP TABLE __fed_catalog_objects_new",
+            )
+            .map_err(engine_error)?;
+        } else {
+            append_objects("catalog_objects", "_fedengine")?;
         }
-        app.flush().map_err(engine_error)?;
     }
     for id in before
         .catalogs
@@ -1065,12 +1114,13 @@ fn write_changes(
     conn: &Connection,
     before: &ManagementState,
     after: &ManagementState,
+    reused: &std::collections::BTreeSet<String>,
 ) -> Result<()> {
     validate_state(after)?;
     // Native identity columns must be available to virtual projections, including
     // first publication. Both indexed facts and projections remain unpublished
     // until this transaction commits.
-    write_catalogs(conn, before, after)?;
+    write_catalogs(conn, before, after, reused)?;
     for snapshot in after.catalogs.values() {
         let source = after
             .sources
@@ -1107,7 +1157,8 @@ fn reuse_unchanged_snapshots(
     conn: &Connection,
     before: &ManagementState,
     after: &mut ManagementState,
-) -> Result<()> {
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut reused = std::collections::BTreeSet::new();
     let mut replacements = Vec::new();
     for new in after
         .catalogs
@@ -1160,8 +1211,9 @@ fn reuse_unchanged_snapshots(
                 source.catalog_snapshot = Some(old_id.clone());
             }
         }
+        reused.insert(old_id);
     }
-    Ok(())
+    Ok(reused)
 }
 pub(super) fn transaction(conn: &Connection, update: ManagementUpdate) -> Result<ManagementState> {
     let started = std::time::Instant::now();
@@ -1174,8 +1226,8 @@ pub(super) fn transaction(conn: &Connection, update: ManagementUpdate) -> Result
         crate::identity::prepare_with_previous(conn, &before, &mut after, |snapshot, visit| {
             visit_objects(conn, snapshot, visit)
         })?;
-        reuse_unchanged_snapshots(conn, &before, &mut after)?;
-        write_changes(conn, &before, &after)?;
+        let reused = reuse_unchanged_snapshots(conn, &before, &mut after)?;
+        write_changes(conn, &before, &after, &reused)?;
         conn.execute_batch("COMMIT").map_err(engine_error)?;
         Ok(after)
     })();
@@ -1333,8 +1385,8 @@ pub(super) fn initialize(conn: &Connection, config: &Config) -> Result<()> {
         crate::identity::prepare_with_previous(conn, &before, &mut after, |snapshot, visit| {
             visit_objects(conn, snapshot, visit)
         })?;
-        reuse_unchanged_snapshots(conn, &before, &mut after)?;
-        write_changes(conn, &before, &after)?;
+        let reused = reuse_unchanged_snapshots(conn, &before, &mut after)?;
+        write_changes(conn, &before, &after, &reused)?;
         conn.execute_batch("COMMIT").map_err(engine_error)?;
         Ok(())
     })();
@@ -1562,6 +1614,80 @@ mod tests {
         );
         assert!(failure.is_err());
         assert_eq!(read_state(&connection).unwrap(), before);
+        // Verify repeated in-place PK upserts + rollback never trigger DuckDB RevertCommit abort.
+        for round in 1..=3 {
+            let src_id = DataSourceId("pg_upsert".into());
+            let res = transaction(
+                &connection,
+                Box::new(move |state| {
+                    let key = state
+                        .sources
+                        .values()
+                        .find(|s| s.id == src_id)
+                        .map(|s| s.incarnation.clone())
+                        .unwrap_or_else(|| "inc-upsert".into());
+                    let revision = SourceRevision {
+                        incarnation: key.clone(),
+                        revision: round,
+                        definition: DataSourceDefinition {
+                            organization: None,
+                            id: src_id.clone(),
+                            kind: DataSourceKind::Postgres,
+                            catalog_alias: "pg_upsert".into(),
+                            namespace: None,
+                            secret_ref: "TEST_DSN".into(),
+                            default_schema: "public".into(),
+                            read_only: true,
+                            ddl_enabled: false,
+                            allowed_schemas: vec!["public".into()],
+                            enabled: true,
+                        },
+                        bindings: vec![SchemaBinding {
+                            remote_schema: "public".into(),
+                            enabled: true,
+                        }],
+                    };
+                    state.revisions.insert(revision.key(), revision);
+                    state.sources.insert(
+                        key.clone(),
+                        ManagedSource {
+                            id: src_id.clone(),
+                            incarnation: key,
+                            kind: DataSourceKind::Postgres,
+                            catalog_alias: "pg_upsert".into(),
+                            namespace: None,
+                            desired_revision: round,
+                            applied_revision: Some(round),
+                            desired_enabled: true,
+                            status: SourceStatus::Active,
+                            generation: round,
+                            deleted: false,
+                            current_operation: None,
+                            last_error: None,
+                            catalog_snapshot: None,
+                        },
+                    );
+                    if round == 2 {
+                        return Err(EngineError::config("injected rollback after PK update"));
+                    }
+                    Ok(())
+                }),
+            );
+            if round == 2 {
+                assert!(res.is_err());
+            } else {
+                res.unwrap();
+            }
+        }
+        assert_eq!(
+            read_state(&connection)
+                .unwrap()
+                .sources
+                .get("inc-upsert")
+                .unwrap()
+                .desired_revision,
+            3
+        );
         for version in [1, 4, 5, 99] {
             connection.execute_batch(&format!("DELETE FROM _fedengine.schema_migrations; INSERT INTO _fedengine.schema_migrations VALUES ({version}, 'unsupported')")).unwrap();
             assert!(

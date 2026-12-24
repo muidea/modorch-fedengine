@@ -24,6 +24,17 @@ pub fn rewrite_with_timezone(
     definitions: &[DataSourceDefinition],
     session_timezone: &str,
 ) -> Result<String> {
+    rewrite_with_temporal_context(sql, sources, definitions, session_timezone, None)
+}
+
+/// Timezone-aware pushdown rewriter with optional MySQL `CONVERT_TZ` probe status.
+pub fn rewrite_with_temporal_context(
+    sql: &str,
+    sources: &BTreeSet<DataSourceId>,
+    definitions: &[DataSourceDefinition],
+    session_timezone: &str,
+    mysql_tz_available: Option<bool>,
+) -> Result<String> {
     let mut statements = Analyzer::parse(sql)?;
     if statements.len() != 1 {
         return Ok(sql.to_string());
@@ -68,6 +79,41 @@ pub fn rewrite_with_timezone(
         _ => ControlFlow::Continue(()),
     })
     .is_break();
+    let wrap_explain = |rewritten: String, mut statements: Vec<Statement>| -> Result<String> {
+        if !explain_wrapper {
+            return Ok(rewritten);
+        }
+        let mut parsed = Analyzer::parse(&rewritten)?;
+        let Some(Statement::Query(rewritten_query)) = parsed.pop() else {
+            return Err(EngineError::new(
+                "XX000",
+                "failed to rewrap EXPLAIN query after pushdown",
+            ));
+        };
+        if !parsed.is_empty() {
+            return Err(EngineError::new(
+                "XX000",
+                "failed to rewrap EXPLAIN query after pushdown",
+            ));
+        }
+        if let Statement::Explain { statement, .. } = &mut statements[0] {
+            *statement = Statement::Query(rewritten_query).into();
+        }
+        Ok(statements.remove(0).to_string())
+    };
+    if !has_param_or_decode
+        && sources.len() == 1
+        && let Some(id) = sources.iter().next()
+        && let Some(source) = definitions.iter().find(|d| &d.id == id)
+        && let Some(rewritten) = crate::temporal_pushdown::try_rewrite(
+            query,
+            source,
+            session_timezone,
+            mysql_tz_available,
+        )?
+    {
+        return wrap_explain(rewritten, statements);
+    }
     let non_utc_session = !session_timezone.trim().eq_ignore_ascii_case("UTC");
     if !has_param_or_decode
         && !non_utc_session
@@ -82,24 +128,7 @@ pub fn rewrite_with_timezone(
             ))
         && let Some(rewritten) = try_single_source_pushdown(query, source)?
     {
-        if explain_wrapper {
-            let mut parsed = Analyzer::parse(&rewritten)?;
-            let Some(Statement::Query(rewritten_query)) = parsed.pop() else {
-                return Err(EngineError::new(
-                    "XX000",
-                    "failed to rewrap EXPLAIN query after pushdown",
-                ));
-            };
-            if !parsed.is_empty() {
-                return Err(EngineError::new(
-                    "XX000",
-                    "failed to rewrap EXPLAIN query after pushdown",
-                ));
-            }
-            *query = *rewritten_query;
-            return Ok(statements.remove(0).to_string());
-        }
-        return Ok(rewritten);
+        return wrap_explain(rewritten, statements);
     }
     if sources.iter().any(|id| {
         definitions
@@ -117,6 +146,9 @@ fn ident_text(ident: &Ident) -> String {
     ident.value.clone()
 }
 
+pub(crate) fn object_parts_pub(name: &ObjectName) -> Option<Vec<String>> {
+    object_parts(name)
+}
 fn object_parts(name: &ObjectName) -> Option<Vec<String>> {
     name.0
         .iter()
@@ -274,12 +306,30 @@ fn rewrite_greenplum_table_factor(
     }
 }
 
+fn all_set_expr_branches_have_from(body: &SetExpr, allow_set_op: bool) -> bool {
+    match body {
+        SetExpr::Select(s) => !s.from.is_empty(),
+        SetExpr::SetOperation { left, right, .. } if allow_set_op => {
+            all_set_expr_branches_have_from(left, true)
+                && all_set_expr_branches_have_from(right, true)
+        }
+        _ => false,
+    }
+}
+
+fn first_select_mut(body: &mut SetExpr) -> Option<&mut Select> {
+    match body {
+        SetExpr::Select(s) => Some(s),
+        SetExpr::SetOperation { left, .. } => first_select_mut(left),
+        _ => None,
+    }
+}
+
 fn try_single_source_pushdown(
     query: &mut Query,
     source: &DataSourceDefinition,
 ) -> Result<Option<String>> {
-    let has_from = matches!(query.body.as_ref(), SetExpr::Select(s) if !s.from.is_empty());
-    if !has_from {
+    if !all_set_expr_branches_have_from(query.body.as_ref(), source.kind.is_mysql_family()) {
         return Ok(None);
     }
     let mut ctes = BTreeSet::new();
@@ -289,6 +339,7 @@ fn try_single_source_pushdown(
     collect_single_source_info(
         query,
         &source.catalog_alias,
+        source.kind.is_mysql_family(),
         &mut ctes,
         &mut table_count,
         &mut star_present,
@@ -305,7 +356,7 @@ fn try_single_source_pushdown(
             return Ok(None);
         }
     }
-    let SetExpr::Select(select) = query.body.as_mut() else {
+    let Some(select) = first_select_mut(query.body.as_mut()) else {
         return Ok(None);
     };
     let outer_projection = match unique_pushdown_projection(select) {
@@ -325,9 +376,88 @@ fn try_single_source_pushdown(
     )))
 }
 
+fn collect_set_expr_info(
+    body: &SetExpr,
+    catalog: &str,
+    allow_set_op: bool,
+    local_ctes: &mut BTreeSet<String>,
+    table_count: &mut usize,
+    star_present: &mut bool,
+    eligible: &mut bool,
+) {
+    match body {
+        SetExpr::Select(select) => {
+            for item in &select.projection {
+                if matches!(
+                    item,
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+                ) {
+                    *star_present = true;
+                }
+            }
+            let _ = visit_relations(select.as_ref(), |name| {
+                if let Some(parts) = object_parts(name) {
+                    match parts.as_slice() {
+                        [single] if local_ctes.contains(&single.to_ascii_lowercase()) => {}
+                        [cat, _, _] if cat.eq_ignore_ascii_case(catalog) => {
+                            *table_count += 1;
+                        }
+                        _ => {
+                            *eligible = false;
+                            return ControlFlow::Break(());
+                        }
+                    }
+                } else {
+                    *eligible = false;
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            });
+            let _ = visit_expressions(select.as_ref(), |expr| {
+                if let Expr::Subquery(sub) = expr {
+                    collect_single_source_info(
+                        sub,
+                        catalog,
+                        allow_set_op,
+                        local_ctes,
+                        table_count,
+                        star_present,
+                        eligible,
+                    );
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        SetExpr::SetOperation { left, right, .. } if allow_set_op => {
+            collect_set_expr_info(
+                left,
+                catalog,
+                true,
+                local_ctes,
+                table_count,
+                star_present,
+                eligible,
+            );
+            collect_set_expr_info(
+                right,
+                catalog,
+                true,
+                local_ctes,
+                table_count,
+                star_present,
+                eligible,
+            );
+        }
+        _ => {
+            *eligible = false;
+        }
+    }
+}
+
 fn collect_single_source_info(
     query: &Query,
     catalog: &str,
+    allow_set_op: bool,
     outer_ctes: &mut BTreeSet<String>,
     table_count: &mut usize,
     star_present: &mut bool,
@@ -340,6 +470,7 @@ fn collect_single_source_info(
             collect_single_source_info(
                 &cte.query,
                 catalog,
+                allow_set_op,
                 &mut local_ctes,
                 table_count,
                 star_present,
@@ -347,49 +478,15 @@ fn collect_single_source_info(
             );
         }
     }
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        *eligible = false;
-        return;
-    };
-    for item in &select.projection {
-        if matches!(
-            item,
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
-        ) {
-            *star_present = true;
-        }
-    }
-    let _ = visit_relations(select.as_ref(), |name| {
-        if let Some(parts) = object_parts(name) {
-            match parts.as_slice() {
-                [single] if local_ctes.contains(&single.to_ascii_lowercase()) => {}
-                [cat, _, _] if cat.eq_ignore_ascii_case(catalog) => {
-                    *table_count += 1;
-                }
-                _ => {
-                    *eligible = false;
-                    return ControlFlow::Break(());
-                }
-            }
-        } else {
-            *eligible = false;
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    });
-    let _ = visit_expressions(select.as_ref(), |expr| {
-        if let Expr::Subquery(sub) = expr {
-            collect_single_source_info(
-                sub,
-                catalog,
-                &mut local_ctes,
-                table_count,
-                star_present,
-                eligible,
-            );
-        }
-        ControlFlow::<()>::Continue(())
-    });
+    collect_set_expr_info(
+        query.body.as_ref(),
+        catalog,
+        allow_set_op,
+        &mut local_ctes,
+        table_count,
+        star_present,
+        eligible,
+    );
 }
 
 fn mysql_family_remote_compatible(query: &Query) -> bool {
@@ -425,6 +522,18 @@ fn mysql_family_remote_compatible(query: &Query) -> bool {
                     ..
                 })
             );
+            let body_ok = matches!(
+                q.body.as_ref(),
+                SetExpr::Select(_)
+                    | SetExpr::Query(_)
+                    | SetExpr::SetOperation {
+                        op: SetOperator::Union | SetOperator::Intersect | SetOperator::Except,
+                        set_quantifier: SetQuantifier::None
+                            | SetQuantifier::All
+                            | SetQuantifier::Distinct,
+                        ..
+                    }
+            );
             if q.with.as_ref().is_some_and(|w| w.recursive)
                 || q.order_by.is_some()
                 || q.fetch.is_some()
@@ -434,7 +543,7 @@ fn mysql_family_remote_compatible(query: &Query) -> bool {
                 || q.settings.is_some()
                 || q.format_clause.is_some()
                 || !q.pipe_operators.is_empty()
-                || !matches!(q.body.as_ref(), SetExpr::Select(_) | SetExpr::Query(_))
+                || !body_ok
             {
                 self.ok = false;
                 return ControlFlow::Break(());
@@ -1177,6 +1286,13 @@ mod tests {
         assert_eq!(
             rewrite_with_timezone(at_sql, &my, &defs, "UTC").unwrap(),
             at_sql
+        );
+
+        let union_sql = "SELECT my_src.app.t.id FROM my_src.app.t UNION ALL SELECT my_src.app.t.id FROM my_src.app.t";
+        let union_out = rewrite_with_timezone(union_sql, &my, &defs, "UTC").unwrap();
+        assert!(
+            union_out.contains("mysql_query('my_src'") && union_out.contains("UNION ALL"),
+            "{union_out}"
         );
     }
 }

@@ -28,22 +28,79 @@ pub(crate) struct ResultColumn {
     type_modifier: i32,
 }
 struct ReadOnly;
-fn is_show_timezone_statement(s: &Statement) -> bool {
+fn show_variable_name(s: &Statement) -> Option<String> {
     let Statement::ShowVariable { variable } = s else {
-        return false;
+        return None;
     };
     let name = variable
         .iter()
         .map(|i| i.value.to_ascii_lowercase())
         .collect::<Vec<_>>()
         .join(".");
-    matches!(name.as_str(), "time.zone" | "timezone")
+    match name.as_str() {
+        "" => None,
+        "time.zone" => Some("timezone".into()),
+        _ => Some(name),
+    }
+}
+
+fn resolve_show_setting(
+    name: &str,
+    timezone: &modorch_fedengine_pg_compat::SessionTimeZone,
+) -> Result<(&'static str, String)> {
+    match name {
+        "timezone" => Ok(("TimeZone", timezone.display.clone())),
+        "transaction_read_only" => Ok(("transaction_read_only", "on".into())),
+        "default_transaction_read_only" => Ok(("default_transaction_read_only", "on".into())),
+        "transaction_isolation" => Ok(("transaction_isolation", "read committed".into())),
+        "default_transaction_isolation" => {
+            Ok(("default_transaction_isolation", "read committed".into()))
+        }
+        "server_version" => Ok((
+            "server_version",
+            modorch_fedengine_pg_compat::SERVER_VERSION.into(),
+        )),
+        "server_version_num" => Ok(("server_version_num", "160000".into())),
+        "server_encoding" => Ok(("server_encoding", "UTF8".into())),
+        "client_encoding" => Ok(("client_encoding", "UTF8".into())),
+        "standard_conforming_strings" => Ok(("standard_conforming_strings", "on".into())),
+        "datestyle" => Ok(("datestyle", "ISO, MDY".into())),
+        "integer_datetimes" => Ok(("integer_datetimes", "on".into())),
+        "search_path" => Ok(("search_path", "public".into())),
+        _ => Err(EngineError::new(
+            "42704",
+            format!("unrecognized configuration parameter \"{name}\""),
+        )),
+    }
+}
+
+fn handle_show_statement(
+    s: &Statement,
+    timezone: &modorch_fedengine_pg_compat::SessionTimeZone,
+    started: Instant,
+) -> Option<Result<QueryResult>> {
+    let name = show_variable_name(s)?;
+    Some(match resolve_show_setting(&name, timezone) {
+        Ok((col_name, value)) => Ok(QueryResult {
+            columns: vec![ResultColumn {
+                name: col_name.into(),
+                type_name: "Text".into(),
+                type_oid: 25,
+                type_modifier: -1,
+            }],
+            rows: vec![vec![Some(value)]],
+            notices: vec![],
+            truncated: false,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        }),
+        Err(err) => Err(err),
+    })
 }
 impl Visitor for ReadOnly {
     type Break = EngineError;
     fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<Self::Break> {
         if !matches!(s, Statement::Query(_))
-            && !is_show_timezone_statement(s)
+            && show_variable_name(s).is_none()
             && !matches!(
                 s,
                 Statement::Explain {
@@ -105,20 +162,9 @@ pub(crate) async fn execute(
     let started = Instant::now();
     if let Ok(statements) = modorch_fedengine_ddl::Analyzer::parse(&sql)
         && statements.len() == 1
-        && is_show_timezone_statement(&statements[0])
+        && let Some(show_result) = handle_show_statement(&statements[0], &timezone, started)
     {
-        return Ok(QueryResult {
-            columns: vec![ResultColumn {
-                name: "TimeZone".into(),
-                type_name: "Text".into(),
-                type_oid: 25,
-                type_modifier: -1,
-            }],
-            rows: vec![vec![Some(timezone.display)]],
-            notices: vec![],
-            truncated: false,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
+        return show_result;
     }
     let _guard = CancelOnDrop(cancel.clone());
     let deadline = started + timeout;
@@ -303,6 +349,8 @@ mod tests {
             "VALUES (1)",
             "SHOW TIME ZONE",
             "SHOW timezone",
+            "SHOW transaction_read_only",
+            "SHOW server_version",
         ] {
             read_only(sql).unwrap();
         }
@@ -316,5 +364,62 @@ mod tests {
         ] {
             assert!(read_only(sql).is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn show_settings_cover_pg_browser_probes_and_reject_unknown() {
+        let tz = modorch_fedengine_pg_compat::parse_session_timezone("Asia/Shanghai").unwrap();
+        let eval = |sql: &str| {
+            let stmt = modorch_fedengine_ddl::Analyzer::parse(sql)
+                .unwrap()
+                .remove(0);
+            handle_show_statement(&stmt, &tz, Instant::now()).unwrap()
+        };
+
+        let tz_res = eval("SHOW TIME ZONE").unwrap();
+        assert_eq!(tz_res.columns[0].name, "TimeZone");
+        assert_eq!(tz_res.rows, vec![vec![Some("Asia/Shanghai".into())]]);
+
+        assert_eq!(
+            eval("SHOW transaction_read_only").unwrap().rows,
+            vec![vec![Some("on".into())]]
+        );
+        assert_eq!(
+            eval("SHOW default_transaction_read_only").unwrap().rows,
+            vec![vec![Some("on".into())]]
+        );
+        assert_eq!(
+            eval("SHOW transaction_isolation").unwrap().rows,
+            vec![vec![Some("read committed".into())]]
+        );
+        assert_eq!(
+            eval("SHOW server_version").unwrap().rows,
+            vec![vec![Some(
+                modorch_fedengine_pg_compat::SERVER_VERSION.into()
+            )]]
+        );
+        assert_eq!(
+            eval("SHOW client_encoding").unwrap().rows,
+            vec![vec![Some("UTF8".into())]]
+        );
+        assert_eq!(
+            eval("SHOW standard_conforming_strings").unwrap().rows,
+            vec![vec![Some("on".into())]]
+        );
+        assert_eq!(
+            eval("SHOW datestyle").unwrap().rows,
+            vec![vec![Some("ISO, MDY".into())]]
+        );
+        assert_eq!(
+            eval("SHOW integer_datetimes").unwrap().rows,
+            vec![vec![Some("on".into())]]
+        );
+        assert_eq!(
+            eval("SHOW search_path").unwrap().rows,
+            vec![vec![Some("public".into())]]
+        );
+
+        let err = eval("SHOW nonexistent_guc").unwrap_err();
+        assert_eq!(err.sqlstate, "42704");
     }
 }

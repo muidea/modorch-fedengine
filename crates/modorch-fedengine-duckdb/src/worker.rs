@@ -8,10 +8,112 @@ use modorch_fedengine_contract::*;
 use modorch_fedengine_core::*;
 use modorch_fedengine_datasource::DataSourceRegistry;
 use std::{
-    sync::atomic::Ordering,
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
+
+pub(super) type FetchMetricsCache = Arc<Mutex<Option<Vec<String>>>>;
+
+const FETCH_METRICS_FUNCTIONS: [&str; 5] = [
+    "postgres_fetch_metrics",
+    "mysql_fetch_metrics",
+    "oracle_fetch_metrics",
+    "sqlserver_fetch_metrics",
+    "odbc_fetch_metrics",
+];
+
+fn probe_fetch_metrics_functions(conn: &Connection, cache: &FetchMetricsCache) -> Vec<String> {
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.as_ref()
+    {
+        return cached.clone();
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT function_name FROM duckdb_functions() WHERE function_name IN ('postgres_fetch_metrics','mysql_fetch_metrics','oracle_fetch_metrics','sqlserver_fetch_metrics','odbc_fetch_metrics') ORDER BY 1",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for item in rows {
+        let Ok(name) = item else {
+            return Vec::new();
+        };
+        let lower = name.to_ascii_lowercase();
+        if FETCH_METRICS_FUNCTIONS.contains(&lower.as_str()) && !found.contains(&lower) {
+            found.push(lower);
+        }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(found.clone());
+    }
+    found
+}
+
+fn read_fetch_metrics_totals(conn: &Connection, fns: &[String]) -> Option<(u64, u64)> {
+    if fns.is_empty() {
+        return None;
+    }
+    let mut total_rows = 0_u64;
+    let mut total_bytes = 0_u64;
+    let mut any_ok = false;
+    for fn_name in fns {
+        if !FETCH_METRICS_FUNCTIONS.contains(&fn_name.as_str()) {
+            continue;
+        }
+        let sql = format!(
+            "SELECT COALESCE(SUM(rows_fetched), 0)::BIGINT, COALESCE(SUM(bytes_fetched), 0)::BIGINT FROM {fn_name}()"
+        );
+        if let Ok((rows, bytes)) = conn.query_row(&sql, [], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        }) {
+            total_rows = total_rows.saturating_add(u64::try_from(rows).unwrap_or(0));
+            total_bytes = total_bytes.saturating_add(u64::try_from(bytes).unwrap_or(0));
+            any_ok = true;
+        }
+    }
+    any_ok.then_some((total_rows, total_bytes))
+}
+
+fn saturating_fetch_metrics_delta(before: (u64, u64), after: (u64, u64)) -> (u64, u64) {
+    (
+        after.0.saturating_sub(before.0),
+        after.1.saturating_sub(before.1),
+    )
+}
+
+struct FetchMetricsGuard<'a> {
+    conn: &'a Connection,
+    fns: Vec<String>,
+    baseline: Option<(u64, u64)>,
+}
+
+impl<'a> FetchMetricsGuard<'a> {
+    fn capture(conn: &'a Connection, cache: &FetchMetricsCache) -> Self {
+        let fns = probe_fetch_metrics_functions(conn, cache);
+        let baseline = read_fetch_metrics_totals(conn, &fns);
+        Self {
+            conn,
+            fns,
+            baseline,
+        }
+    }
+}
+
+impl Drop for FetchMetricsGuard<'_> {
+    fn drop(&mut self) {
+        let Some(before) = self.baseline else {
+            return;
+        };
+        if let Some(after) = read_fetch_metrics_totals(self.conn, &self.fns) {
+            let (rows_fetched, bytes_fetched) = saturating_fetch_metrics_delta(before, after);
+            tracing::debug!(rows_fetched, bytes_fetched, "source fetch metrics");
+        }
+    }
+}
 pub(super) struct WorkerOutput<'a> {
     pub(super) sender: &'a mpsc::Sender<ResultChunk>,
     pub(super) completion: Option<oneshot::Sender<Completion>>,
@@ -21,15 +123,22 @@ pub(super) struct Metadata {
     pub(super) columns: Vec<ColumnMeta>,
     pub(super) parameters: Vec<PgType>,
 }
+pub(super) struct WorkerRuntime<'a> {
+    pub(super) metrics: &'a EngineMetrics,
+    pub(super) pg_adapter_loaded: bool,
+    pub(super) fetch_metrics_cache: &'a FetchMetricsCache,
+}
 pub(super) fn run(
     conn: &Connection,
     r: &ExecuteRequest,
     c: &Config,
     registry: &DataSourceRegistry,
     output: WorkerOutput<'_>,
-    metrics: &EngineMetrics,
-    pg_adapter_loaded: bool,
+    env: WorkerRuntime<'_>,
 ) -> Result<()> {
+    let metrics = env.metrics;
+    let pg_adapter_loaded = env.pg_adapter_loaded;
+    let fetch_metrics_cache = env.fetch_metrics_cache;
     if r.cancel.is_cancelled() {
         return Err(EngineError::new(
             "57014",
@@ -67,6 +176,14 @@ pub(super) fn run(
             })
         })
         .collect::<Result<_>>()?;
+    if (r.kind != StatementKind::Query || r.guarded_ddl.is_some() || r.guarded_mutation.is_some())
+        && !c.write_enabled
+    {
+        return Err(EngineError::new(
+            "25006",
+            "write operations are disabled; server is in read-only mode",
+        ));
+    }
     if let Some(plan) = &r.guarded_ddl
         && crate::guarded_crud::is_native_scanner_catalog(conn, &plan.catalog, plan.kind)
     {
@@ -272,6 +389,10 @@ pub(super) fn run(
         } else {
             Default::default()
         };
+        let _fetch_metrics = r
+            .metadata
+            .is_none()
+            .then(|| FetchMetricsGuard::capture(conn, fetch_metrics_cache));
         let mut stream = exec_stmt
             .stream_arrow(params_from_iter(values.iter()))
             .map_err(engine_error)?;
@@ -433,4 +554,32 @@ fn apply_explain_redactions(value: Cell, r: &ExecuteRequest) -> Cell {
         return Cell::Text(text);
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_metrics_probe_cache_and_saturating_delta() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE MACRO postgres_fetch_metrics() AS TABLE SELECT 12::BIGINT AS rows_fetched, 4096::BIGINT AS bytes_fetched;
+             CREATE MACRO custom_ignored_fetch_metrics() AS TABLE SELECT 99::BIGINT AS rows_fetched, 9999::BIGINT AS bytes_fetched;",
+        )
+        .unwrap();
+        let cache: FetchMetricsCache = Arc::new(Mutex::new(None));
+        let fns = probe_fetch_metrics_functions(&conn, &cache);
+        assert_eq!(fns, vec!["postgres_fetch_metrics".to_string()]);
+        assert_eq!(
+            *cache.lock().unwrap(),
+            Some(vec!["postgres_fetch_metrics".to_string()])
+        );
+        assert_eq!(read_fetch_metrics_totals(&conn, &fns), Some((12, 4096)));
+        assert_eq!(
+            saturating_fetch_metrics_delta((10, 1000), (22, 5096)),
+            (12, 4096)
+        );
+        assert_eq!(saturating_fetch_metrics_delta((22, 5096), (5, 100)), (0, 0));
+    }
 }

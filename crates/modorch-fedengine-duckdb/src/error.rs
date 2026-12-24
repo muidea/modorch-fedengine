@@ -125,8 +125,33 @@ pub(super) fn engine_error(e: duckdb::Error) -> EngineError {
         _ => {}
     }
     let raw = e.to_string();
+    if let Some(env) = parse_fqe_source_error(&raw) {
+        let sqlstate = classify_source_error(
+            &env.source_error.product,
+            &env.source_error.code,
+            &env.source_error.state,
+        );
+        return EngineError::new(
+            sqlstate,
+            format!(
+                "remote {} source error during {}",
+                if env.source_error.product.is_empty() {
+                    "database"
+                } else {
+                    &env.source_error.product
+                },
+                env.stage
+            ),
+        );
+    }
     let text = diagnostic_body(&raw).to_lowercase();
-    let (code, message) = if text.starts_with("invalid input error: __fed_pg_division_by_zero")
+    let (code, message) = if text.starts_with("out of range error: fqe_pg_temporal_out_of_range:") {
+        ("22008", "date/time field value out of range")
+    } else if text.starts_with("conversion error: fqe_pg_temporal_invalid_datetime:") {
+        ("22007", "invalid input syntax for type timestamp")
+    } else if text.starts_with("not implemented error: fqe_pg_temporal_unsupported_format:") {
+        ("0A000", "datetime format is not supported")
+    } else if text.starts_with("invalid input error: __fed_pg_division_by_zero")
         || text.starts_with("divide by zero error:")
     {
         ("22012", "division by zero")
@@ -283,6 +308,8 @@ pub(super) fn map_sqlstate(code: &str) -> &'static str {
         "23503" => "23503",
         "23505" => "23505",
         "23514" => "23514",
+        "25006" => "25006",
+        "28000" => "28000",
         "3D000" => "3D000",
         "3F000" => "3F000",
         "40001" => "40001",
@@ -305,8 +332,213 @@ pub(super) fn map_sqlstate(code: &str) -> &'static str {
         "55P03" => "55P03",
         "57014" => "57014",
         "57P01" => "57P01",
+        "58000" => "58000",
         _ => "XX000",
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FqeSourceEnvelope {
+    pub(super) source_error: FqeSourceErrorBody,
+    pub(super) stage: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) query: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) query_omitted: bool,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct FqeSourceErrorBody {
+    #[allow(dead_code)]
+    pub(super) version: u32,
+    pub(super) product: String,
+    pub(super) state: String,
+    pub(super) code: String,
+    pub(super) message: String,
+    #[allow(dead_code)]
+    pub(super) constraint: String,
+}
+
+pub(super) fn parse_fqe_source_error(raw: &str) -> Option<FqeSourceEnvelope> {
+    let mut message = raw.trim();
+    for _ in 0..3 {
+        let prior = message;
+        for prefix in ["IO Error: ", "Binder Error: "] {
+            if let Some(rest) = message.strip_prefix(prefix) {
+                message = rest;
+            }
+        }
+        if message == prior {
+            break;
+        }
+    }
+    let rest = message.strip_prefix("FQE_SOURCE_ERROR ")?;
+    let document = rest.split('\n').next().unwrap_or("");
+    if document.is_empty() || document.len() > (1 << 20) {
+        return None;
+    }
+    let envelope: FqeSourceEnvelope = serde_json::from_str(document).ok()?;
+    if !matches!(
+        envelope.stage.as_str(),
+        "source_connect"
+            | "source_prepare"
+            | "source_describe"
+            | "source_execute"
+            | "source_bind"
+            | "source_fetch"
+            | "source_result"
+    ) {
+        return None;
+    }
+    let s = &envelope.source_error;
+    if s.product.is_empty() && s.state.is_empty() && s.code.is_empty() && s.message.is_empty() {
+        return None;
+    }
+    Some(envelope)
+}
+
+pub(super) fn classify_source_error(product: &str, code: &str, state: &str) -> &'static str {
+    let product = product.to_ascii_lowercase();
+    let mapped = match product.as_str() {
+        "mysql" | "mariadb" => match code {
+            "1242" => Some("21000"),
+            "1052" => Some("42702"),
+            "1054" => Some("42703"),
+            "1146" => Some("42P01"),
+            "1142" | "1143" | "1370" => Some("42501"),
+            "1045" => Some("28P01"),
+            "1064" => Some("42601"),
+            "1062" => Some("23505"),
+            "1451" | "1452" => Some("23503"),
+            "1048" | "1364" => Some("23502"),
+            "3819" | "4025" => Some("23514"),
+            "1205" | "3572" => Some("55P03"),
+            "1317" | "3024" => Some("57014"),
+            "2002" | "2003" | "2006" | "2013" | "2055" => Some("08006"),
+            "1265" => Some("22P02"),
+            "1406" => Some("22001"),
+            _ => None,
+        },
+        "oracle" => match code {
+            "1839" | "1841" | "1843" | "1847" | "1848" | "1849" | "1850" | "1851" | "1852"
+            | "1865" => Some("22008"),
+            "1830" | "1840" | "1858" | "1861" => Some("22007"),
+            "942" => Some("42P01"),
+            "904" => Some("42703"),
+            "918" => Some("42702"),
+            "1031" => Some("42501"),
+            "1017" => Some("28P01"),
+            "1427" => Some("21000"),
+            "1476" => Some("22012"),
+            "1722" => Some("22P02"),
+            "1" => Some("23505"),
+            "1400" => Some("23502"),
+            "2290" => Some("23514"),
+            "2291" | "2292" => Some("23503"),
+            "54" => Some("55P03"),
+            "1013" => Some("57014"),
+            "3113" | "3114" | "3135" | "12541" => Some("08006"),
+            _ => None,
+        },
+        "sqlserver" => match code {
+            "242" | "296" => Some("22008"),
+            "241" | "295" => Some("22007"),
+            "207" => Some("42703"),
+            "208" => Some("42P01"),
+            "209" => Some("42702"),
+            "229" => Some("42501"),
+            "512" => Some("21000"),
+            "2627" | "2601" => Some("23505"),
+            "515" => Some("23502"),
+            "1222" => Some("55P03"),
+            "18456" => Some("28P01"),
+            _ => None,
+        },
+        "db2" => match code {
+            "-181" => Some("22008"),
+            "-180" | "-20448" => Some("22007"),
+            _ => None,
+        },
+        "dameng" => match code {
+            "-6602" => Some("23505"),
+            "-6609" => Some("23502"),
+            "-6604" | "-6605" => Some("23514"),
+            "-6606" | "-6607" => Some("23503"),
+            "-6102" | "-6108" | "-6111" | "-6116" | "-6119" => Some("22003"),
+            "-6169" | "-6170" => Some("22001"),
+            "-6112" | "-6114" | "-6118" | "-6121" => Some("22007"),
+            "-6105" => Some("22P02"),
+            _ => None,
+        },
+        "hana" => match code {
+            "301" => Some("23505"),
+            "287" => Some("23502"),
+            "461" | "462" => Some("23503"),
+            "456" | "457" | "677" => Some("23514"),
+            "293" | "314" | "339" => Some("22003"),
+            "274" => Some("22001"),
+            "303" => Some("22007"),
+            "131" | "146" => Some("55P03"),
+            "258" => Some("42501"),
+            "259" => Some("42P01"),
+            "260" => Some("42703"),
+            "268" => Some("42702"),
+            "304" => Some("22012"),
+            "305" => Some("21000"),
+            "10" => Some("28P01"),
+            _ => None,
+        },
+        _ => None,
+    };
+    mapped.unwrap_or_else(|| map_sqlstate(state))
+}
+
+pub(super) fn duckdb_fatal_header(msg: &str) -> &str {
+    let lower = msg.to_ascii_lowercase();
+    if let Some(pos) = lower.find("\nchunk:") {
+        msg[..pos].trim()
+    } else {
+        msg.trim()
+    }
+}
+
+pub(super) fn is_duckdb_instance_fatal(e: &duckdb::Error) -> bool {
+    let raw = e.to_string();
+    let header = duckdb_fatal_header(&raw).to_ascii_lowercase();
+    if header.contains("fqe_source_error") {
+        return false;
+    }
+    header.starts_with("fatal error:") || header.contains("database has been invalidated")
+}
+
+pub(super) fn check_not_invalidated(
+    flag: &std::sync::atomic::AtomicBool,
+) -> modorch_fedengine_core::Result<()> {
+    if flag.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(EngineError::new(
+            "57P01",
+            "DuckDB instance has been fatally invalidated; restart required",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn observe_duckdb_error(
+    e: duckdb::Error,
+    flag: &std::sync::atomic::AtomicBool,
+    operation: &str,
+) -> EngineError {
+    if is_duckdb_instance_fatal(&e) && !flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        tracing::error!(
+            operation = operation,
+            "DuckDB instance fatally invalidated; manual restart required (local database file preserved)"
+        );
+    }
+    engine_error(e)
 }
 
 /// MySQL 8 information_schema strings can arrive with a binary collation.
@@ -357,7 +589,63 @@ mod tests {
                     .into(),
             ),
         );
-        assert_ne!(engine_error(fqe_syntax).sqlstate, "23000");
+        assert_eq!(engine_error(fqe_syntax).sqlstate, "42601");
+
+        // Complete vendor SQLSTATE and temporal sentinel checks.
+        for (product, code, state, want) in [
+            ("mysql", "1451", "23000", "23503"),
+            ("mysql", "4025", "HY000", "23514"),
+            ("oracle", "1", "23000", "23505"),
+            ("oracle", "1843", "HY000", "22008"),
+            ("sqlserver", "2627", "23000", "23505"),
+            ("db2", "-180", "22007", "22007"),
+            ("dameng", "-6602", "HY000", "23505"),
+            ("hana", "131", "HY000", "55P03"),
+        ] {
+            assert_eq!(
+                classify_source_error(product, code, state),
+                want,
+                "{product}/{code}"
+            );
+        }
+        assert_eq!(map_sqlstate("25006"), "25006");
+        for (msg, want) in [
+            (
+                "Out of Range Error: FQE_PG_TEMPORAL_OUT_OF_RANGE: year overflow",
+                "22008",
+            ),
+            (
+                "Conversion Error: FQE_PG_TEMPORAL_INVALID_DATETIME: bad date",
+                "22007",
+            ),
+            (
+                "Not implemented Error: FQE_PG_TEMPORAL_UNSUPPORTED_FORMAT: J",
+                "0A000",
+            ),
+        ] {
+            let err = duckdb::Error::DuckDBFailure(duckdb::ffi::Error::new(1), Some(msg.into()));
+            assert_eq!(engine_error(err).sqlstate, want, "{msg}");
+        }
+        assert!(is_duckdb_instance_fatal(&duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error::new(1),
+            Some(
+                "FATAL Error: database has been invalidated because of a previous fatal error"
+                    .into()
+            )
+        )));
+        assert!(!is_duckdb_instance_fatal(&duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error::new(1),
+            Some(
+                "FATAL Error: FQE_SOURCE_ERROR {\"source_error\":{\"message\":\"remote\"}}".into()
+            )
+        )));
+        assert!(is_duckdb_instance_fatal(&duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error::new(1),
+            Some(
+                "Invalid Input Error: database has been invalidated\nChunk: FQE_SOURCE_ERROR"
+                    .into()
+            )
+        )));
 
         for (msg, expected_state) in [
             (

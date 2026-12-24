@@ -6,20 +6,34 @@ use duckdb::Connection;
 use modorch::{prelude::*, *};
 use modorch_fedengine_contract::ManagementStorage;
 use modorch_fedengine_core::*;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub struct DuckdbInstanceFactory {
     pub config: Arc<Config>,
 }
 pub(super) struct DuckdbInstance {
     pub root: Arc<Mutex<RootConnection>>,
+    pub fatal_invalidated: Arc<AtomicBool>,
 }
 // Field drop order closes the native root before releasing its file claim.
 // Every storage/runtime root Arc retains this pair, including retained work.
 pub(super) struct RootConnection {
     connection: Connection,
     pub(super) pg_adapter_loaded: bool,
+    pub(super) fatal_invalidated: Arc<AtomicBool>,
+    pub(super) fetch_metrics_cache: crate::worker::FetchMetricsCache,
     _claim: Option<crate::file_claim::FileClaim>,
+}
+impl RootConnection {
+    pub(super) fn clone_checked(&self, op: &str) -> Result<Connection> {
+        crate::error::check_not_invalidated(&self.fatal_invalidated)?;
+        self.connection
+            .try_clone()
+            .map_err(|e| crate::error::observe_duckdb_error(e, &self.fatal_invalidated, op))
+    }
 }
 impl std::ops::Deref for RootConnection {
     type Target = Connection;
@@ -51,6 +65,8 @@ impl InitiatorFactory for DuckdbInstanceFactory {
 impl Lifecycle for InstanceInitiator {
     async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
         let config = self.config.clone();
+        let fatal_invalidated = Arc::new(AtomicBool::new(false));
+        let root_fatal = fatal_invalidated.clone();
         let connection = ctx
             .tasks
             .spawn_blocking_io(move |_| {
@@ -63,6 +79,8 @@ impl Lifecycle for InstanceInitiator {
                 let conn = RootConnection {
                     connection: conn,
                     pg_adapter_loaded,
+                    fatal_invalidated: root_fatal,
+                    fetch_metrics_cache: Arc::new(Mutex::new(None)),
                     _claim: claim,
                 };
                 crate::storage::initialize(&conn, &config).map_err(fw)?;
@@ -71,17 +89,22 @@ impl Lifecycle for InstanceInitiator {
             .wait_finished()
             .await?;
         let root = Arc::new(Mutex::new(connection));
-        self.instance = Some(Arc::new(DuckdbInstance { root: root.clone() }));
+        self.instance = Some(Arc::new(DuckdbInstance {
+            root: root.clone(),
+            fatal_invalidated: fatal_invalidated.clone(),
+        }));
         {
             self.storage = Some(Arc::new(ManagementStorage {
                 port: Arc::new(DuckdbStore {
                     root,
+                    fatal_invalidated,
                     tasks: ctx.tasks.clone(),
                     writer: Arc::new(tokio::sync::Mutex::new(())),
                     views: Arc::new(Mutex::new(crate::storage::CatalogViews::default())),
                 }),
             }));
         }
+        let _ = Ordering::SeqCst;
         Ok(())
     }
     async fn teardown(&mut self, _: &ShutdownContext) -> FrameworkResult<()> {

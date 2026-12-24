@@ -1470,6 +1470,16 @@ pub(crate) fn build_guarded_plan(
                     "DDL action is not enabled for DB2 dialect",
                 ));
             }
+            if intent.action == "add_column"
+                && intent
+                    .columns
+                    .iter()
+                    .any(|c| c.not_null && c.default_kind.is_none())
+            {
+                return Err(EngineError::unsupported(
+                    "DB2 ALTER TABLE ADD COLUMN NOT NULL requires a DEFAULT clause",
+                ));
+            }
             for c in intent.constraint.iter().chain(intent.constraints.iter()) {
                 if c.kind == "foreign_key" && matches!(c.on_update.as_str(), "set_null" | "cascade")
                 {

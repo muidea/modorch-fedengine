@@ -261,7 +261,12 @@ impl ColumnBatch {
             }
             app.flush().map_err(engine_error)?;
         }
-        conn.execute_batch("INSERT OR REPLACE INTO _fedengine.column_identity SELECT * FROM __fed_columns_new; DROP TABLE __fed_columns_new").map_err(engine_error)
+        conn.execute_batch(
+            "INSERT INTO _fedengine.column_identity SELECT * FROM __fed_columns_new \
+             ON CONFLICT (table_oid, attnum) DO UPDATE SET name=excluded.name, source_id=excluded.source_id, retired=excluded.retired; \
+             DROP TABLE __fed_columns_new",
+        )
+        .map_err(engine_error)
     }
 }
 fn retained_categories(old: &CatalogObject, new: &mut CatalogObject) {

@@ -47,6 +47,7 @@ impl Lifecycle for DuckdbInitiator {
             .get(&ComponentRef::initiator("duckdb-instance"), "instance")?;
         let instance = instance_handle.acquire()?;
         let root = instance.root.clone();
+        let fatal_invalidated = instance.fatal_invalidated.clone();
         let config = self.config.clone();
         let registry = registry_handle.acquire()?;
         let setup_root = root.clone();
@@ -100,6 +101,7 @@ impl Lifecycle for DuckdbInitiator {
         let runtime = Arc::new(DuckdbRuntime {
             metrics: self.metrics.clone(),
             root,
+            fatal_invalidated,
             slots: Arc::new(Semaphore::new(self.config.duckdb.max_workers)),
             tasks: ctx.tasks.clone(),
             config: self.config.clone(),

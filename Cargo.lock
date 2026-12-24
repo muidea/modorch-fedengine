@@ -1384,6 +1384,7 @@ dependencies = [
 name = "modorch-fedengine-ddl"
 version = "0.1.1"
 dependencies = [
+ "chrono",
  "modorch-fedengine-contract",
  "modorch-fedengine-core",
  "modorch-fedengine-pg-compat",

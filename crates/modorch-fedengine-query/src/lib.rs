@@ -79,6 +79,105 @@ impl Module for QueryModule {
         }))
     }
 }
+
+async fn probe_mysql_tz_cached(
+    handler: &QueryHandler,
+    source: &DataSourceDefinition,
+    generation: u64,
+    generations: &std::collections::BTreeMap<DataSourceId, SourceVersion>,
+    ownership: Box<dyn Send>,
+    r: &QueryRequest,
+    tz_name: &str,
+) -> Option<bool> {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+        time::{Duration, Instant},
+    };
+    static CACHE: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = format!(
+        "{}|{generation}|{}|{}",
+        source.catalog_alias,
+        source.secret_ref,
+        tz_name.to_ascii_lowercase()
+    );
+    let now = Instant::now();
+    {
+        let guard = cache.lock().unwrap();
+        if let Some((avail, expires)) = guard.get(&key)
+            && now < *expires
+        {
+            return Some(*avail);
+        }
+    }
+    let runtime = handler.runtime.acquire().ok()?;
+    let remote_probe = format!(
+        "SELECT CONVERT_TZ('2026-01-01 00:00:00', 'UTC', {}) IS NOT NULL AS ok",
+        quote_literal(tz_name)
+    );
+    let probe_sql = format!(
+        "SELECT ok FROM mysql_query({}, {})",
+        quote_literal(&source.catalog_alias),
+        quote_literal(&remote_probe)
+    );
+    let probe_deadline = r.deadline.min(Instant::now() + Duration::from_secs(5));
+    let reply = runtime
+        .port
+        .submit(
+            ExecuteRequest {
+                metadata: None,
+                principal: r.principal.clone(),
+                session_id: r.session_id,
+                sql: probe_sql,
+                kind: StatementKind::Query,
+                parameters: vec![],
+                parameter_types: vec![],
+                prepare_only: false,
+                generations: generations.clone(),
+                deadline: probe_deadline,
+                cancel: r.cancel.clone(),
+                ddl_source: None,
+                command: "SELECT".into(),
+                returning: None,
+                guarded_mutation: None,
+                guarded_ddl: None,
+                explain_redactions: vec![],
+                session_timezone: "UTC".into(),
+            },
+            ownership,
+        )
+        .await
+        .ok()?;
+    let RuntimeReply::Accepted(accepted) = reply else {
+        return None;
+    };
+    let mut stream = accepted.take_stream().ok()?;
+    let mut available = None;
+    while let Some(chunk) = stream.receiver.recv().await {
+        if let ResultChunk::Rows(rows) = chunk
+            && let Some(row) = rows.first()
+            && let Some(cell) = row.first()
+        {
+            available = match cell {
+                Cell::Bool(b) => Some(*b),
+                Cell::I16(n) => Some(*n != 0),
+                Cell::I32(n) => Some(*n != 0),
+                Cell::I64(n) => Some(*n != 0),
+                Cell::Null => Some(false),
+                _ => None,
+            };
+            break;
+        }
+    }
+    if let Some(avail) = available {
+        cache
+            .lock()
+            .unwrap()
+            .insert(key, (avail, Instant::now() + Duration::from_secs(300)));
+    }
+    available
+}
 struct QueryHandler {
     config: Arc<Config>,
     registry: ServiceHandle<DataSourceRegistry>,
@@ -646,7 +745,12 @@ impl QueryHandler {
                 String::new()
             };
             let schema = primary.schema.clone();
-            intent.into_guarded_plan(source, schema.clone(), schema, owner)?
+            let database = source
+                .organization
+                .as_ref()
+                .map(|o| o.database.clone())
+                .unwrap_or_default();
+            intent.into_guarded_plan(source, database, schema, owner)?
         } else {
             None
         };
@@ -659,11 +763,39 @@ impl QueryHandler {
                 .unwrap();
             index.duckdb_adapter_sql(source.kind)?
         } else if analysis.kind == Kind::Query {
-            modorch_fedengine_ddl::rewrite_pushdown_with_timezone(
+            let mysql_tz_available = if analysis.sources.len() == 1
+                && let Some(id) = analysis.sources.iter().next()
+                && let Some(source) = definitions.iter().find(|d| &d.id == id)
+                && source.kind.is_mysql_family()
+                && let Some(tz_name) = modorch_fedengine_ddl::needs_mysql_tz_probe(
+                    &analysis.sql,
+                    &session_tz.duckdb_zone,
+                ) {
+                let generation = generations.get(id).map(|v| v.generation).unwrap_or(0);
+                let probe_ownership: Box<dyn Send> = Box::new((
+                    self.runtime.acquire().map_err(message_error)?,
+                    self.registry.acquire().map_err(message_error)?,
+                    shared_leases.clone(),
+                ));
+                probe_mysql_tz_cached(
+                    self,
+                    source,
+                    generation,
+                    &generations,
+                    probe_ownership,
+                    r,
+                    &tz_name,
+                )
+                .await
+            } else {
+                None
+            };
+            modorch_fedengine_ddl::rewrite_pushdown_with_temporal_context(
                 &analysis.sql,
                 &analysis.sources,
                 &definitions,
                 &session_tz.duckdb_zone,
+                mysql_tz_available,
             )?
         } else {
             analysis.sql

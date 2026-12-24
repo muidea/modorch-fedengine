@@ -151,8 +151,16 @@ fn reconcile(
             .map_err(engine_error)?;
         }
     }
-    conn.execute("DELETE FROM _fedengine.virtual_databases", [])
-        .map_err(engine_error)?;
+    let surviving: BTreeSet<&str> = definitions.iter().map(|d| d.name.as_str()).collect();
+    for old in &previous {
+        if !surviving.contains(old.config.name.as_str()) {
+            conn.execute(
+                "DELETE FROM _fedengine.virtual_databases WHERE name=?",
+                [&old.config.name],
+            )
+            .map_err(engine_error)?;
+        }
+    }
     for definition in definitions {
         let old = previous.iter().find(|d| d.config.name == definition.name);
         let revision = match old {
@@ -663,9 +671,9 @@ pub(super) fn publish(conn: &Connection, state: &ManagementState) -> Result<()> 
         };
         let snapshot = empty_snapshot(base.clone(), &db, schemas);
         // This small base projection changes when the last mapped public contributor
-        // is disabled or resumed. Replace it in the same publication transaction.
-        projection::remove(conn, &base)?;
-        projection::publish(conn, &snapshot, &db.config.name)?;
+        // is disabled or resumed. Replace it in the same publication transaction
+        // without deleting and re-inserting the same primary key in metadata_projection_state.
+        projection::replace(conn, &snapshot, &db.config.name)?;
         // Owner identities are resolved for the caller by the catalog planner.
         conn.execute(
             "UPDATE _fedengine.meta_pg_database SET datallowconn=? WHERE _snapshot_id=?",

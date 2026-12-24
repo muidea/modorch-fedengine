@@ -75,25 +75,16 @@ pub(super) fn normalized_mutation_source_state(
     source: Option<&GuardedSourceError>,
     fallback: &str,
 ) -> &'static str {
-    if let Some(err) = source
-        && err.product.eq_ignore_ascii_case("mysql")
-    {
-        match err.code.as_str() {
-            "1452" => return "23503",
-            "3819" => return "23514",
-            "1048" => return "23502",
-            "1265" => return "22P02",
-            "1406" => return "22001",
-            "1242" => return "21000",
-            "1052" => return "42702",
-            _ => {}
-        }
+    if let Some(err) = source {
+        let state = err.state.as_str();
+        let effective_state = if state.len() == 5 && map_sqlstate(state) != "XX000" {
+            state
+        } else {
+            fallback
+        };
+        return crate::error::classify_source_error(&err.product, &err.code, effective_state);
     }
-    let candidate = source
-        .map(|s| s.state.as_str())
-        .filter(|s| s.len() == 5)
-        .unwrap_or(fallback);
-    map_sqlstate(candidate)
+    map_sqlstate(fallback)
 }
 
 fn is_scanner_dictionary_metadata_stage(stage: &str) -> bool {
@@ -494,6 +485,12 @@ fn check_kingbase_descriptor_and_params<'a>(
             ));
         }
     };
+    if facts.get("legacy_catalog").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(EngineError::new(
+            "0A000",
+            "KingbaseES must not report legacy_catalog metadata",
+        ));
+    }
     let encoding = facts.get("encoding").and_then(|v| v.as_str()).unwrap_or("");
     let mode = facts.get("mode").and_then(|v| v.as_str()).unwrap_or("");
     let empty_str_is_null = facts
@@ -537,6 +534,110 @@ fn check_kingbase_descriptor_and_params<'a>(
             && let Cell::Text(s) = cell
         {
             check_text(s)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_pg_major_minor(version: &str) -> Option<(u32, u32)> {
+    let trimmed = version.trim();
+    if let Ok(num) = trimmed.parse::<u32>() {
+        if num >= 10000 {
+            return Some((num / 10000, (num / 100) % 100));
+        }
+        return Some((num, 0));
+    }
+    let mut parts = trimmed.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts
+        .next()
+        .and_then(|p| {
+            p.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0);
+    Some((major, minor))
+}
+
+fn is_legacy_greenplum_returning_unsupported(version: &str) -> bool {
+    matches!(parse_pg_major_minor(version), Some((major, minor)) if major < 9 || (major == 9 && minor < 4))
+}
+
+fn check_mysql_generated_columns_not_written(
+    descriptor_json: &str,
+    native_sql: &str,
+) -> Result<()> {
+    let doc: serde_json::Value = serde_json::from_str(descriptor_json)
+        .map_err(|_| EngineError::new("XX000", "guarded metadata descriptor is invalid JSON"))?;
+    let Some(cols) = doc.get("columns").and_then(|v| v.as_array()) else {
+        return Ok(());
+    };
+    let generated: std::collections::BTreeSet<String> = cols
+        .iter()
+        .filter(|c| {
+            c.get("generated").and_then(|v| v.as_bool()) == Some(true)
+                || !c
+                    .get("generated_expression")
+                    .or_else(|| c.get("generation_expression"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty()
+        })
+        .filter_map(|c| c.get("name").and_then(|n| n.as_str()))
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if generated.is_empty() {
+        return Ok(());
+    }
+    let trimmed = native_sql.trim_start();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("INSERT") {
+        // Check explicit column list if present, or block implicit full-row INSERT into a table with generated columns.
+        if let Some(open) = trimmed.find('(')
+            && let Some(values_pos) = upper.find("VALUES")
+            && open < values_pos
+            && let Some(close) = trimmed[open + 1..values_pos].rfind(')')
+        {
+            for col in trimmed[open + 1..open + 1 + close].split(',') {
+                let norm = col.trim().trim_matches('`').to_ascii_lowercase();
+                if generated.contains(&norm) {
+                    return Err(EngineError::unsupported(format!(
+                        "cannot write MySQL generated column {norm}"
+                    )));
+                }
+            }
+        } else {
+            return Err(EngineError::unsupported(
+                "INSERT without an explicit column list is disabled when the target MySQL table contains generated columns",
+            ));
+        }
+    } else if upper.starts_with("UPDATE")
+        && let Some(set_pos) = upper.find(" SET ")
+    {
+        let after_set = &trimmed[set_pos + 5..];
+        let end_pos = after_set
+            .to_ascii_uppercase()
+            .find(" WHERE ")
+            .unwrap_or(after_set.len());
+        for assign in after_set[..end_pos].split(',') {
+            if let Some((lhs, _)) = assign.split_once('=') {
+                let norm = lhs
+                    .trim()
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('`')
+                    .to_ascii_lowercase();
+                if generated.contains(&norm) {
+                    return Err(EngineError::unsupported(format!(
+                        "cannot update MySQL generated column {norm}"
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -603,6 +704,17 @@ pub(super) fn execute(
         ));
     }
 
+    if plan.kind == DataSourceKind::Greenplum
+        && plan.returning.is_some()
+        && is_legacy_greenplum_returning_unsupported(&version)
+    {
+        return Err(EngineError::unsupported(
+            "legacy Greenplum (< 9.4) does not support INSERT RETURNING",
+        ));
+    }
+    if plan.kind.is_mysql_family() {
+        check_mysql_generated_columns_not_written(&descriptor, &plan.native_sql)?;
+    }
     let returning_info = if let Some(ret) = &plan.returning {
         let info = parse_returning_descriptor(
             &descriptor,
@@ -1148,6 +1260,41 @@ mod tests {
                 duckdb::types::Value::Text("1970-01-01 00:00:00.000000".into())
             );
         }
+
+        // P1-3: KingbaseES legacy_catalog rejection, Greenplum < 9.4 RETURNING gate, MySQL generated write check.
+        let kb_legacy =
+            r#"{"product_facts":{"encoding":"UTF8","mode":"pg","legacy_catalog":true}}"#;
+        assert_eq!(
+            check_kingbase_descriptor_and_params(kb_legacy, &[], [])
+                .unwrap_err()
+                .sqlstate,
+            "0A000"
+        );
+        assert!(is_legacy_greenplum_returning_unsupported("8.3.23"));
+        assert!(!is_legacy_greenplum_returning_unsupported("9.4.26"));
+        let my_gen_desc =
+            r#"{"columns":[{"name":"id","generated":false},{"name":"total","generated":true}]}"#;
+        assert!(
+            check_mysql_generated_columns_not_written(
+                my_gen_desc,
+                "INSERT INTO `erp`.`items` (`id`, `total`) VALUES (?, ?)"
+            )
+            .is_err()
+        );
+        assert!(
+            check_mysql_generated_columns_not_written(
+                my_gen_desc,
+                "INSERT INTO `erp`.`items` (`id`) VALUES (?)"
+            )
+            .is_ok()
+        );
+        assert!(
+            check_mysql_generated_columns_not_written(
+                my_gen_desc,
+                "UPDATE `erp`.`items` SET `total` = ? WHERE `id` = ?"
+            )
+            .is_err()
+        );
 
         // P0-3: KingbaseES SQL_ASCII and empty_str_is_null/oracle mode checks
         let kb_ascii_oracle = r#"{"product_facts":{"encoding":"SQL_ASCII","mode":"oracle","empty_str_is_null":"on"}}"#;

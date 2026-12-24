@@ -81,8 +81,28 @@ impl Analyzer {
                     .iter()
                     .find(|s| &s.id == id)
                     .ok_or_else(|| EngineError::new("55000", "source is unavailable"))?;
-                if !source.allowed_schemas.contains(remote_schema)
-                    || !allowed_namespace(remote_schema)
+                let case_insensitive = matches!(
+                    source.kind,
+                    DataSourceKind::Oracle
+                        | DataSourceKind::Mysql
+                        | DataSourceKind::Mariadb
+                        | DataSourceKind::Sqlserver
+                        | DataSourceKind::Dameng
+                        | DataSourceKind::Db2
+                        | DataSourceKind::Hana
+                );
+                let resolved_schema = if case_insensitive {
+                    source
+                        .allowed_schemas
+                        .iter()
+                        .find(|s| s.eq_ignore_ascii_case(remote_schema))
+                        .cloned()
+                        .unwrap_or_else(|| remote_schema.clone())
+                } else {
+                    remote_schema.clone()
+                };
+                if !source.allowed_schemas.contains(&resolved_schema)
+                    || !allowed_namespace(&resolved_schema)
                 {
                     return Err(EngineError::denied(
                         "namespace is outside the data source allowlist",
@@ -91,7 +111,7 @@ impl Analyzer {
                 return Ok(ObjectRef {
                     source: id.clone(),
                     catalog: source.catalog_alias.clone(),
-                    schema: remote_schema.clone(),
+                    schema: resolved_schema,
                     name: object,
                 });
             }
@@ -168,6 +188,26 @@ impl Analyzer {
                 }
                 _ => return Err(EngineError::unsupported("invalid object qualification")),
             }
+        };
+        let case_insensitive = matches!(
+            source.kind,
+            DataSourceKind::Oracle
+                | DataSourceKind::Mysql
+                | DataSourceKind::Mariadb
+                | DataSourceKind::Sqlserver
+                | DataSourceKind::Dameng
+                | DataSourceKind::Db2
+                | DataSourceKind::Hana
+        );
+        let schema = if case_insensitive {
+            source
+                .allowed_schemas
+                .iter()
+                .find(|s| s.eq_ignore_ascii_case(&schema))
+                .cloned()
+                .unwrap_or(schema)
+        } else {
+            schema
         };
         if !source.allowed_schemas.contains(&schema)
             || ["pg_catalog", "information_schema", "sys", "mysql"]
@@ -523,6 +563,8 @@ impl VisitorMut for Binder<'_> {
                         | "date_trunc"
                         | "btrim"
                         | "to_char"
+                        | "to_date"
+                        | "to_timestamp"
                         | "json_build_object"
                         | "octet_length"
                         | "pg_typeof"
@@ -578,6 +620,8 @@ impl VisitorMut for Binder<'_> {
                 "date_part",
                 "extract",
                 "to_char",
+                "to_date",
+                "to_timestamp",
                 "now",
                 "current_timestamp",
                 "current_date",

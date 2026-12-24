@@ -1346,7 +1346,7 @@ async fn remote_crud_federation_ddl_index_generation_and_zero_cross_source_effec
         "CREATE TABLE crm.fedengine_vdb_denied(id INTEGER)",
     ] {
         let err = ro_client.simple_query(sql).await.unwrap_err();
-        assert_eq!(err.code().unwrap().code(), "42501", "{sql}");
+        assert_eq!(err.code().unwrap().code(), "25006", "{sql}");
     }
     drop(ro_client);
     ro_driver.await.unwrap();

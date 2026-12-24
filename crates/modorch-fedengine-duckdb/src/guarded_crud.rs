@@ -93,6 +93,8 @@ fn is_scanner_dictionary_metadata_stage(stage: &str) -> bool {
         "source_objects"
             | "source_locks"
             | "source_table"
+            | "source_metadata"
+            | "source_capability"
             | "source_triggers"
             | "source_policies"
             | "source_mviews"
@@ -119,8 +121,11 @@ pub(super) fn map_status_failure(
         && sqlstate == "42501"
         && is_scanner_dictionary_metadata_stage(stage)
         && let Some(ref src) = source
-        && src.product.eq_ignore_ascii_case("oracle")
-        && (src.code == "942" || src.state == "42S02")
+        && ((src.product.eq_ignore_ascii_case("oracle")
+            && (src.code == "942" || src.state == "42S02"))
+            || (src.product.eq_ignore_ascii_case("dameng")
+                && (matches!(src.code.as_str(), "-2106" | "-2111" | "-5504")
+                    || matches!(src.state.as_str(), "42S02" | "42501"))))
     {
         let raw_detail = if src.message.is_empty() {
             default_msg
@@ -199,8 +204,29 @@ pub(super) fn parse_returning_descriptor(
         })
         .ok_or_else(|| EngineError::unsupported("returned column OID is unavailable"))?;
     let pg = returning_oid_to_pg_type(oid, mysql)?;
+    let is_oracle_number = col
+        .get("source_type")
+        .or_else(|| col.get("data_type"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|dt| {
+            let lower = dt.trim().to_ascii_lowercase();
+            lower == "number" || lower.starts_with("number(")
+        })
+        || col
+            .get("data_type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|dt| {
+                let lower = dt.trim().to_ascii_lowercase();
+                lower == "number" || lower.starts_with("number(")
+            });
     if pg == PgType::Numeric {
-        let max_prec = if mysql { 20 } else { 18 };
+        let max_prec = if mysql {
+            20
+        } else if is_oracle_number {
+            19
+        } else {
+            18
+        };
         let typmod = col
             .get("pg_type")
             .and_then(|t| t.get("typmod"))
@@ -1213,6 +1239,24 @@ mod tests {
         );
         assert_eq!(perm_err.sqlstate, "42501");
         assert!(perm_err.message.contains("ORA-00942"));
+        for (stage, code, state) in [
+            ("source_table", "-2106", "42S02"),
+            ("source_metadata", "-2111", "42S02"),
+            ("source_capability", "-5504", "42501"),
+            ("source_policies", "", "42501"),
+        ] {
+            let dm_err = map_status_failure(
+                "CONFIRMED_NOT_EXECUTED",
+                "42501",
+                stage,
+                &format!(
+                    r#"{{"product":"dameng","state":"{state}","code":"{code}","message":"dictionary denied"}}"#
+                ),
+                "permission denied",
+            );
+            assert_eq!(dm_err.sqlstate, "42501", "dameng {stage}/{code}/{state}");
+            assert!(dm_err.message.contains("dictionary denied"));
+        }
 
         let valid_typmod = (10i64 << 16) + 4;
         let desc_ok = format!(
@@ -1228,8 +1272,24 @@ mod tests {
             parse_returning_descriptor(desc_prec_ok, "id", false).unwrap(),
             ("id".into(), 1700, PgType::Numeric)
         );
-        for bad_desc in [
+        for ok_desc in [
             r#"{"columns":[{"name":"id","data_type":"NUMBER","precision":19,"scale":0}]}"#
+                .to_string(),
+            format!(
+                r#"{{"columns":[{{"name":"id","source_type":"NUMBER","pg_type":{{"oid":1700,"typmod":{}}}}}]}}"#,
+                (19i64 << 16) + 4
+            ),
+        ] {
+            assert_eq!(
+                parse_returning_descriptor(&ok_desc, "id", false).unwrap(),
+                ("id".into(), 1700, PgType::Numeric),
+                "{ok_desc}"
+            );
+        }
+        for bad_desc in [
+            r#"{"columns":[{"name":"id","data_type":"NUMBER","precision":20,"scale":0}]}"#
+                .to_string(),
+            r#"{"columns":[{"name":"id","data_type":"DECIMAL","precision":19,"scale":0}]}"#
                 .to_string(),
             r#"{"columns":[{"name":"id","data_type":"NUMBER","precision":10,"scale":2}]}"#
                 .to_string(),

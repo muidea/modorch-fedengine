@@ -71,14 +71,12 @@ async fn scram_simple_extended_parameters_null_and_error_recovery() {
         .unwrap();
     assert_eq!(row.get::<_, i32>(0), 42);
     assert_eq!(row.get::<_, Option<String>>(1), None);
+    let begin_err = c.simple_query("BEGIN").await.unwrap_err();
+    let begin_db = begin_err.as_db_error().unwrap();
+    assert_eq!(begin_db.code().code(), "0A000");
     assert_eq!(
-        c.simple_query("BEGIN")
-            .await
-            .unwrap_err()
-            .code()
-            .unwrap()
-            .code(),
-        "0A000"
+        begin_db.detail(),
+        Some("code=FEATURE_NOT_SUPPORTED; stage=query; origin=fedengine; error_kind=unsupported")
     );
     assert!(c.prepare("SELECT read_text('/etc/passwd')").await.is_err());
     assert_eq!(
@@ -774,8 +772,10 @@ async fn batch1_numeric_interval_point_array_guc_and_cast_contracts() {
         }
     }
     assert!(
-        parse_err.iter().any(|m| m.contains("42501")),
-        "expected failing Parse error, got {parse_err:?}"
+        parse_err
+            .iter()
+            .any(|m| m.contains("42501") && m.contains("stage=parse")),
+        "expected failing Parse error with stage=parse detail, got {parse_err:?}"
     );
     packet(&mut raw, b'D', b"S\0").await;
     packet(&mut raw, b'S', &[]).await;

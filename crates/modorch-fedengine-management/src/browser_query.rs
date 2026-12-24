@@ -44,30 +44,50 @@ fn show_variable_name(s: &Statement) -> Option<String> {
     }
 }
 
+fn browser_setting_session(
+    database: Option<&VirtualDatabase>,
+    timezone: &modorch_fedengine_pg_compat::SessionTimeZone,
+) -> (SessionContext, MetadataScope) {
+    let mut settings = std::collections::BTreeMap::new();
+    if !timezone.is_utc {
+        settings.insert("timezone".into(), timezone.display.clone());
+    }
+    let session = SessionContext {
+        database: database
+            .map(|db| db.config.name.clone())
+            .unwrap_or_default(),
+        database_oid: database.map(|db| db.oid),
+        settings,
+        ..Default::default()
+    };
+    let scope = MetadataScope {
+        database: session.database.clone(),
+        principal: database
+            .map(|db| db.config.owner.clone())
+            .unwrap_or_default(),
+        virtual_database: database.cloned(),
+        ..Default::default()
+    };
+    (session, scope)
+}
+
 fn resolve_show_setting(
     name: &str,
+    database: Option<&VirtualDatabase>,
     timezone: &modorch_fedengine_pg_compat::SessionTimeZone,
-) -> Result<(&'static str, String)> {
-    match name {
-        "timezone" => Ok(("TimeZone", timezone.display.clone())),
-        "transaction_read_only" => Ok(("transaction_read_only", "on".into())),
-        "default_transaction_read_only" => Ok(("default_transaction_read_only", "on".into())),
-        "transaction_isolation" => Ok(("transaction_isolation", "read committed".into())),
-        "default_transaction_isolation" => {
-            Ok(("default_transaction_isolation", "read committed".into()))
-        }
-        "server_version" => Ok((
-            "server_version",
-            modorch_fedengine_pg_compat::SERVER_VERSION.into(),
-        )),
-        "server_version_num" => Ok(("server_version_num", "160000".into())),
-        "server_encoding" => Ok(("server_encoding", "UTF8".into())),
-        "client_encoding" => Ok(("client_encoding", "UTF8".into())),
-        "standard_conforming_strings" => Ok(("standard_conforming_strings", "on".into())),
-        "datestyle" => Ok(("datestyle", "ISO, MDY".into())),
-        "integer_datetimes" => Ok(("integer_datetimes", "on".into())),
-        "search_path" => Ok(("search_path", "public".into())),
-        _ => Err(EngineError::new(
+) -> Result<(String, String)> {
+    let canon = modorch_fedengine_pg_compat::canonical_setting_name(name);
+    let col_name = modorch_fedengine_pg_compat::setting_display_name(name);
+    if matches!(
+        canon.as_str(),
+        "transaction_read_only" | "default_transaction_read_only"
+    ) {
+        return Ok((col_name, "on".into()));
+    }
+    let (session, scope) = browser_setting_session(database, timezone);
+    match modorch_fedengine_pg_compat::setting(&session, &scope, &canon) {
+        Ok(val) => Ok((col_name, val)),
+        Err(_) => Err(EngineError::new(
             "42704",
             format!("unrecognized configuration parameter \"{name}\""),
         )),
@@ -76,14 +96,55 @@ fn resolve_show_setting(
 
 fn handle_show_statement(
     s: &Statement,
+    database: Option<&VirtualDatabase>,
     timezone: &modorch_fedengine_pg_compat::SessionTimeZone,
     started: Instant,
 ) -> Option<Result<QueryResult>> {
     let name = show_variable_name(s)?;
-    Some(match resolve_show_setting(&name, timezone) {
+    if name.eq_ignore_ascii_case("all") {
+        let (session, scope) = browser_setting_session(database, timezone);
+        let rows =
+            modorch_fedengine_pg_compat::default_setting_entries(&session, &scope, Some(true))
+                .into_iter()
+                .map(|e| {
+                    vec![
+                        Some(e.name.to_string()),
+                        Some(e.setting),
+                        Some(e.description.to_string()),
+                    ]
+                })
+                .collect();
+        return Some(Ok(QueryResult {
+            columns: vec![
+                ResultColumn {
+                    name: "name".into(),
+                    type_name: "Text".into(),
+                    type_oid: 25,
+                    type_modifier: -1,
+                },
+                ResultColumn {
+                    name: "setting".into(),
+                    type_name: "Text".into(),
+                    type_oid: 25,
+                    type_modifier: -1,
+                },
+                ResultColumn {
+                    name: "description".into(),
+                    type_name: "Text".into(),
+                    type_oid: 25,
+                    type_modifier: -1,
+                },
+            ],
+            rows,
+            notices: vec![],
+            truncated: false,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        }));
+    }
+    Some(match resolve_show_setting(&name, database, timezone) {
         Ok((col_name, value)) => Ok(QueryResult {
             columns: vec![ResultColumn {
-                name: col_name.into(),
+                name: col_name,
                 type_name: "Text".into(),
                 type_oid: 25,
                 type_modifier: -1,
@@ -162,9 +223,27 @@ pub(crate) async fn execute(
     let started = Instant::now();
     if let Ok(statements) = modorch_fedengine_ddl::Analyzer::parse(&sql)
         && statements.len() == 1
-        && let Some(show_result) = handle_show_statement(&statements[0], &timezone, started)
+        && let Some(show_result) =
+            handle_show_statement(&statements[0], Some(database), &timezone, started)
     {
         return show_result;
+    }
+    let (session, _scope) = browser_setting_session(Some(database), &timezone);
+    if let Some((_next, next_tz, col_name)) =
+        modorch_fedengine_pg_compat::set_config_timezone_query(&sql, &session)?
+    {
+        return Ok(QueryResult {
+            columns: vec![ResultColumn {
+                name: col_name,
+                type_name: "Text".into(),
+                type_oid: 25,
+                type_modifier: -1,
+            }],
+            rows: vec![vec![Some(next_tz.display)]],
+            notices: vec![],
+            truncated: false,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
     }
     let _guard = CancelOnDrop(cancel.clone());
     let deadline = started + timeout;
@@ -369,11 +448,26 @@ mod tests {
     #[test]
     fn show_settings_cover_pg_browser_probes_and_reject_unknown() {
         let tz = modorch_fedengine_pg_compat::parse_session_timezone("Asia/Shanghai").unwrap();
+        let db = VirtualDatabase {
+            oid: 100,
+            managed: false,
+            revision: 1,
+            public_oid: 101,
+            schemas: vec![],
+            config: VirtualDatabaseConfig {
+                name: "vdb".into(),
+                namespace: None,
+                owner: "fedengine".into(),
+                connect: vec![],
+                allow_connections: true,
+                schemas: vec![],
+            },
+        };
         let eval = |sql: &str| {
             let stmt = modorch_fedengine_ddl::Analyzer::parse(sql)
                 .unwrap()
                 .remove(0);
-            handle_show_statement(&stmt, &tz, Instant::now()).unwrap()
+            handle_show_statement(&stmt, Some(&db), &tz, Instant::now()).unwrap()
         };
 
         let tz_res = eval("SHOW TIME ZONE").unwrap();
@@ -408,7 +502,7 @@ mod tests {
         );
         assert_eq!(
             eval("SHOW datestyle").unwrap().rows,
-            vec![vec![Some("ISO, MDY".into())]]
+            vec![vec![Some("ISO, YMD".into())]]
         );
         assert_eq!(
             eval("SHOW integer_datetimes").unwrap().rows,
@@ -416,10 +510,42 @@ mod tests {
         );
         assert_eq!(
             eval("SHOW search_path").unwrap().rows,
-            vec![vec![Some("public".into())]]
+            vec![vec![Some("\"$user\", public".into())]]
+        );
+        let all_res = eval("SHOW ALL").unwrap();
+        assert_eq!(all_res.columns.len(), 3);
+        assert!(all_res.rows.iter().any(
+            |r| r[0].as_deref() == Some("timezone") && r[1].as_deref() == Some("Asia/Shanghai")
+        ));
+        assert!(
+            all_res
+                .rows
+                .iter()
+                .any(|r| r[0].as_deref() == Some("transaction_read_only")
+                    && r[1].as_deref() == Some("on"))
         );
 
         let err = eval("SHOW nonexistent_guc").unwrap_err();
         assert_eq!(err.sqlstate, "42704");
+
+        // HTTP set_config('timezone', ..., false) path reuses shared pg-compat parser.
+        let (sess, _) = browser_setting_session(Some(&db), &tz);
+        let (_next, next_tz, col) = modorch_fedengine_pg_compat::set_config_timezone_query(
+            "SELECT set_config('timezone', '+09:00', false) AS tz",
+            &sess,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(col, "tz");
+        assert_eq!(next_tz.display, "+09:00");
+        assert_eq!(
+            modorch_fedengine_pg_compat::set_config_timezone_query(
+                "SELECT set_config('timezone', 'Mars/Invalid', false)",
+                &sess,
+            )
+            .unwrap_err()
+            .sqlstate,
+            "22023"
+        );
     }
 }

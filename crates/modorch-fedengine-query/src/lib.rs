@@ -596,14 +596,25 @@ impl QueryHandler {
                     Box::new(self.runtime.acquire().map_err(message_error)?),
                 )
                 .await?;
+            let source_kind = definitions
+                .iter()
+                .find(|s| s.id == index.table.source)
+                .map(|s| s.kind);
+            let same_ident = |a: &str, b: &str| match source_kind {
+                Some(k) => k.same_ddl_ident(a, b),
+                None => a == b,
+            };
             let owners: Vec<_> = current
                 .iter()
-                .filter(|i| i.schema == index.table.schema && i.index == index.name)
+                .filter(|i| {
+                    same_ident(&i.schema, &index.table.schema) && same_ident(&i.index, &index.name)
+                })
                 .collect();
             if index.if_exists && owners.is_empty() {
                 verified_index_owner = None;
             } else if owners.len() != 1
-                || (!index.table.name.is_empty() && owners[0].table != index.table.name)
+                || (!index.table.name.is_empty()
+                    && !same_ident(&owners[0].table, &index.table.name))
                 || owners[0].protected
             {
                 return Err(EngineError::denied(
@@ -624,11 +635,25 @@ impl QueryHandler {
                     Box::new(self.runtime.acquire().map_err(message_error)?),
                 )
                 .await?;
+            let source_kind = definitions
+                .iter()
+                .find(|s| s.id == primary.source)
+                .map(|s| s.kind);
+            let same_ident = |a: &str, b: &str| match source_kind {
+                Some(k) => k.same_ddl_ident(a, b),
+                None => a == b,
+            };
             let owners: Vec<_> = current
                 .iter()
-                .filter(|i| i.schema == primary.schema && i.index == intent.table_name)
+                .filter(|i| {
+                    same_ident(&i.schema, &primary.schema)
+                        && same_ident(&i.index, &intent.table_name)
+                })
                 .collect();
-            if owners.len() != 1 || owners[0].table != primary.name || owners[0].protected {
+            if owners.len() != 1
+                || !same_ident(&owners[0].table, &primary.name)
+                || owners[0].protected
+            {
                 return Err(EngineError::denied(
                     "index ownership changed while awaiting the DDL fence",
                 ));
@@ -639,6 +664,8 @@ impl QueryHandler {
         let shared_leases = Arc::new((instance, reads));
         let (prepare, parameters, mut wire_types) =
             query_parameters(r, &r.sql, &generations, &Default::default())?;
+        let mut probed_case_columns: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
         if prepare && analysis.kind == Kind::Query && wire_types.iter().any(Option::is_none) {
             let mut table_columns: std::collections::BTreeMap<String, Vec<(String, PgType)>> =
                 std::collections::BTreeMap::new();
@@ -691,6 +718,19 @@ impl QueryHandler {
                         .await;
                     match probe_reply {
                         Ok(RuntimeReply::Prepared(desc)) => {
+                            let names = desc
+                                .columns
+                                .iter()
+                                .map(|c| c.name.clone())
+                                .collect::<Vec<_>>();
+                            probed_case_columns.insert(
+                                format!(
+                                    "{}.{}",
+                                    obj.schema.to_ascii_lowercase(),
+                                    obj.name.to_ascii_lowercase()
+                                ),
+                                names,
+                            );
                             let cols = desc
                                 .columns
                                 .into_iter()
@@ -790,12 +830,103 @@ impl QueryHandler {
             } else {
                 None
             };
-            modorch_fedengine_ddl::rewrite_pushdown_with_temporal_context(
+            let remote_case_columns = if analysis.sources.len() == 1
+                && let Some(id) = analysis.sources.iter().next()
+                && let Some(source) = definitions.iter().find(|d| &d.id == id)
+                && matches!(
+                    source.kind,
+                    DataSourceKind::Oracle
+                        | DataSourceKind::Dameng
+                        | DataSourceKind::Db2
+                        | DataSourceKind::Hana
+                )
+                && !analysis.objects.is_empty()
+                && modorch_fedengine_ddl::needs_temporal_case_probe(&analysis.sql)
+            {
+                if !probed_case_columns.is_empty() {
+                    probed_case_columns
+                } else {
+                    let mut case_map = std::collections::BTreeMap::new();
+                    let schema_runtime = self.runtime.acquire().map_err(message_error)?;
+                    for obj in analysis.objects.iter().take(32) {
+                        if r.cancel.is_cancelled() {
+                            return Err(EngineError::new(
+                                "57014",
+                                "query canceled during temporal case inference",
+                            ));
+                        }
+                        let _ = remaining(r)?;
+                        let raw_probe = format!("SELECT * FROM {} WHERE false", obj.sql());
+                        let probe_sql = modorch_fedengine_ddl::rewrite_pushdown_with_timezone(
+                            &raw_probe,
+                            &analysis.sources,
+                            &definitions,
+                            &session_tz.duckdb_zone,
+                        )?;
+                        let probe_reply = schema_runtime
+                            .port
+                            .submit(
+                                ExecuteRequest {
+                                    metadata: None,
+                                    principal: r.principal.clone(),
+                                    session_id: r.session_id,
+                                    sql: probe_sql,
+                                    kind: StatementKind::Query,
+                                    parameters: vec![],
+                                    parameter_types: vec![],
+                                    prepare_only: true,
+                                    generations: generations.clone(),
+                                    deadline: r.deadline,
+                                    cancel: r.cancel.clone(),
+                                    ddl_source: None,
+                                    command: "SELECT".into(),
+                                    returning: None,
+                                    guarded_mutation: None,
+                                    guarded_ddl: None,
+                                    explain_redactions: vec![],
+                                    session_timezone: session_tz.duckdb_zone.clone(),
+                                },
+                                Box::new((
+                                    self.runtime.acquire().map_err(message_error)?,
+                                    self.registry.acquire().map_err(message_error)?,
+                                    shared_leases.clone(),
+                                )),
+                            )
+                            .await;
+                        match probe_reply {
+                            Ok(RuntimeReply::Prepared(desc)) => {
+                                case_map.insert(
+                                    format!(
+                                        "{}.{}",
+                                        obj.schema.to_ascii_lowercase(),
+                                        obj.name.to_ascii_lowercase()
+                                    ),
+                                    desc.columns.into_iter().map(|c| c.name).collect(),
+                                );
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.sqlstate,
+                                    "57014" | "57P01" | "53300" | "42P01" | "42501" | "08006"
+                                ) =>
+                            {
+                                return Err(e);
+                            }
+                            _ => {}
+                        }
+                    }
+                    case_map
+                }
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            modorch_fedengine_ddl::rewrite_pushdown_with_temporal_and_case_context(
                 &analysis.sql,
                 &analysis.sources,
                 &definitions,
                 &session_tz.duckdb_zone,
                 mysql_tz_available,
+                &remote_case_columns,
             )?
         } else {
             analysis.sql

@@ -907,7 +907,9 @@ pub(super) fn validate_cast_type(ty: &DataType) -> Result<()> {
                 "JSONB encoding is not implemented",
             ));
         }
-        DataType::Numeric(info) | DataType::Decimal(info) => return validate_decimal_info(info),
+        DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => {
+            return validate_decimal_info(info);
+        }
         DataType::Array(ArrayElemTypeDef::AngleBracket(inner))
         | DataType::Array(ArrayElemTypeDef::SquareBracket(inner, _)) => {
             if matches!(inner.as_ref(), DataType::Array(_)) {
@@ -943,30 +945,70 @@ pub(super) fn validate_cast_type(ty: &DataType) -> Result<()> {
                         "JSONB encoding is not implemented",
                     ));
                 }
-                if matches!(
-                    pg_name,
-                    "bool"
-                        | "int2"
-                        | "int4"
-                        | "int8"
-                        | "float4"
-                        | "float8"
-                        | "numeric"
-                        | "varchar"
-                        | "bpchar"
-                        | "text"
-                        | "bytea"
-                        | "date"
-                        | "time"
-                        | "timetz"
-                        | "timestamp"
-                        | "timestamptz"
-                        | "interval"
-                        | "uuid"
-                        | "json"
-                        | "point"
-                ) {
-                    return Ok(());
+                match pg_name {
+                    "numeric" => {
+                        let info = match modifiers.as_slice() {
+                            [] => ExactNumberInfo::None,
+                            [p] => ExactNumberInfo::Precision(p.trim().parse::<u64>().map_err(
+                                |_| {
+                                    EngineError::unsupported(
+                                        "cast target type modifier is not supported",
+                                    )
+                                },
+                            )?),
+                            [p, s] => ExactNumberInfo::PrecisionAndScale(
+                                p.trim().parse::<u64>().map_err(|_| {
+                                    EngineError::unsupported(
+                                        "cast target type modifier is not supported",
+                                    )
+                                })?,
+                                s.trim().parse::<i64>().map_err(|_| {
+                                    EngineError::unsupported(
+                                        "cast target type modifier is not supported",
+                                    )
+                                })?,
+                            ),
+                            _ => {
+                                return Err(EngineError::unsupported(
+                                    "cast target type modifier is not supported",
+                                ));
+                            }
+                        };
+                        return validate_decimal_info(&info);
+                    }
+                    "varchar" | "bpchar" => {
+                        if modifiers.is_empty() {
+                            return Ok(());
+                        }
+                        if modifiers.len() == 1 && modifiers[0].trim().parse::<u64>().is_ok() {
+                            return Ok(());
+                        }
+                        return Err(EngineError::unsupported(
+                            "cast target type modifier is not supported",
+                        ));
+                    }
+                    "interval" => {
+                        if modifiers.is_empty()
+                            || (modifiers.len() == 1
+                                && modifiers[0].trim().parse::<u64>().is_ok_and(|p| p <= 6))
+                        {
+                            return Ok(());
+                        }
+                        return Err(EngineError::unsupported(
+                            "cast target type modifier is not supported",
+                        ));
+                    }
+                    "bool" | "int2" | "int4" | "int8" | "float4" | "float8" | "text" | "bytea"
+                    | "date" | "time" | "timetz" | "timestamp" | "timestamptz" | "uuid"
+                    | "json" | "point" => {
+                        if !modifiers.is_empty() {
+                            return Err(EngineError::unsupported(
+                                "cast target type modifier is not supported",
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
                 }
                 if matches!(
                     pg_name,
@@ -1043,25 +1085,70 @@ pub(super) fn validate_cast_type(ty: &DataType) -> Result<()> {
                     "JSONB encoding is not implemented",
                 ));
             }
-            if matches!(
-                base,
-                "money"
-                    | "inet"
-                    | "cidr"
-                    | "macaddr"
-                    | "macaddr8"
-                    | "xml"
-                    | "bit"
-                    | "varbit"
-                    | "tsvector"
-                    | "tsquery"
-                    | "line"
-                    | "lseg"
-                    | "box"
-                    | "path"
-                    | "polygon"
-                    | "circle"
-            ) {
+            if parts.len() == 1
+                && matches!(
+                    base,
+                    "money"
+                        | "inet"
+                        | "cidr"
+                        | "macaddr"
+                        | "macaddr8"
+                        | "xml"
+                        | "bit"
+                        | "varbit"
+                        | "tsvector"
+                        | "tsquery"
+                        | "line"
+                        | "lseg"
+                        | "box"
+                        | "path"
+                        | "polygon"
+                        | "circle"
+                        | "oid"
+                        | "regclass"
+                        | "regtype"
+                        | "regproc"
+                        | "regprocedure"
+                        | "regoper"
+                        | "regoperator"
+                        | "regrole"
+                        | "regnamespace"
+                        | "regconfig"
+                        | "regdictionary"
+                        | "regcollation"
+                        | "name"
+                        | "char"
+                        | "pg_node_tree"
+                        | "int2vector"
+                        | "oidvector"
+                        | "xid"
+                        | "xid8"
+                        | "cid"
+                        | "tid"
+                        | "aclitem"
+                        | "pg_lsn"
+                        | "pg_snapshot"
+                        | "txid_snapshot"
+                        | "jsonpath"
+                        | "gtsvector"
+                        | "cstring"
+                        | "record"
+                        | "void"
+                        | "unknown"
+                        | "int4range"
+                        | "int8range"
+                        | "numrange"
+                        | "tsrange"
+                        | "tstzrange"
+                        | "daterange"
+                        | "int4multirange"
+                        | "int8multirange"
+                        | "nummultirange"
+                        | "tsmultirange"
+                        | "tstzmultirange"
+                        | "datemultirange"
+                )
+            {
                 return Err(EngineError::unsupported(
                     "cast target type is not supported",
                 ));

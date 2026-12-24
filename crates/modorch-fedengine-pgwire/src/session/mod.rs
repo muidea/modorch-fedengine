@@ -10,7 +10,7 @@ use futures::{Sink, SinkExt};
 use modorch::*;
 use modorch_fedengine_contract::*;
 use modorch_fedengine_core::*;
-use modorch_fedengine_pg_compat::pg_error;
+use modorch_fedengine_pg_compat::{pg_error, pg_error_at_stage};
 use pgwire::{
     api::*,
     error::{PgWireError, PgWireResult},
@@ -373,6 +373,11 @@ impl Backend {
             token: token.clone(),
             armed: true,
         };
+        let stage = if matches!(mode, QueryMode::Prepare { .. }) {
+            "parse"
+        } else {
+            "query"
+        };
         let timeout = Duration::from_millis(self.config.pgwire.query_timeout_ms);
         let request = QueryRequest {
             session: self.session(client),
@@ -399,14 +404,14 @@ impl Backend {
                 hub_options,
             )
             .map_err(|e| {
-                pg_error(EngineError::new(
-                    "53300",
-                    format!("query admission failed: {e}"),
-                ))
+                pg_error_at_stage(
+                    stage,
+                    EngineError::new("53300", format!("query admission failed: {e}")),
+                )
             })?;
-        let reply = tokio::select! {_=token.cancelled()=>return Err(pg_error(EngineError::new("57014","query canceled before execution receipt"))),r=handle.wait(timeout)=>r.map_err(|_|pg_error(EngineError::new("57014","query control deadline exceeded; write outcome may be unknown").unknown()))?};
+        let reply = tokio::select! {_=token.cancelled()=>return Err(pg_error_at_stage(stage, EngineError::new("57014","query canceled before execution receipt"))),r=handle.wait(timeout)=>r.map_err(|_|pg_error_at_stage(stage, EngineError::new("57014","query control deadline exceeded; write outcome may be unknown").unknown()))?};
         if let Err(e) = reply.as_ref() {
-            return Err(pg_error(e.clone()));
+            return Err(pg_error_at_stage(stage, e.clone()));
         }
         guard.armed = false;
         Ok(reply)

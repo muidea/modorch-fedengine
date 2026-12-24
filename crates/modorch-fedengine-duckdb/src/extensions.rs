@@ -29,8 +29,14 @@ pub(super) fn clear_cache_sql(logical: &str, catalog_alias: &str) -> String {
         "postgres" => format!("CALL pg_clear_cache({})", quote_literal(catalog_alias)),
         "mysql" => format!("CALL mysql_clear_cache({})", quote_literal(catalog_alias)),
         "oracle" => "CALL oracle_clear_cache()".to_owned(),
-        "sqlserver" => "CALL sqlserver_clear_cache()".to_owned(),
-        "odbc_catalog" => "CALL odbc_catalog_clear_cache()".to_owned(),
+        "sqlserver" => format!(
+            "CALL sqlserver_clear_cache_scoped({})",
+            quote_literal(catalog_alias)
+        ),
+        "odbc_catalog" => format!(
+            "CALL odbc_catalog_clear_cache_scoped({})",
+            quote_literal(catalog_alias)
+        ),
         other => format!("CALL {other}_clear_cache()"),
     }
 }
@@ -172,7 +178,11 @@ mod tests {
         );
         assert_eq!(
             clear_cache_sql("dameng", "dm_src"),
-            "CALL odbc_catalog_clear_cache()"
+            "CALL odbc_catalog_clear_cache_scoped('dm_src')"
+        );
+        assert_eq!(
+            clear_cache_sql("sqlserver", "ss_src"),
+            "CALL sqlserver_clear_cache_scoped('ss_src')"
         );
         std::fs::write(&path, &data[..data.len() - 1]).unwrap();
         assert!(verify_extension(directory, "postgres").is_err());

@@ -31,7 +31,25 @@ pub use timezone::{
 };
 const PG_EPOCH_MICROS: i64 = 946_684_800_000_000;
 const PG_EPOCH_DAYS: i32 = 10957;
-pub fn pg_error(e: EngineError) -> PgWireError {
+pub fn protocol_diagnostic_for_sqlstate(sqlstate: &str) -> (&'static str, &'static str) {
+    match sqlstate {
+        "42501" => ("PERMISSION_DENIED", "permission"),
+        "42P01" => ("UNDEFINED_TABLE", "undefined_object"),
+        "42704" => ("UNDEFINED_OBJECT", "undefined_object"),
+        "22023" => ("INVALID_PARAMETER_VALUE", "invalid_input"),
+        "0A000" => ("FEATURE_NOT_SUPPORTED", "unsupported"),
+        "08P01" => ("PROTOCOL_VIOLATION", "protocol"),
+        "57014" => ("QUERY_CANCELED", "timeout"),
+        "58000" => ("SYSTEM_ERROR", "system"),
+        "42601" => ("SYNTAX_ERROR", "syntax_error"),
+        "42P18" => ("INDETERMINATE_DATATYPE", "type_resolution"),
+        "3D000" => ("INVALID_CATALOG_NAME", "undefined_object"),
+        _ => ("INTERNAL_ERROR", "internal"),
+    }
+}
+
+pub fn pg_error_at_stage(stage: &str, e: EngineError) -> PgWireError {
+    let stage = if stage.is_empty() { "query" } else { stage };
     let message = if e.outcome_unknown {
         format!(
             "{}; write outcome is unknown, do not retry automatically",
@@ -40,11 +58,20 @@ pub fn pg_error(e: EngineError) -> PgWireError {
     } else {
         e.message
     };
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".into(),
-        e.sqlstate.into(),
-        message,
-    )))
+    let detail = match e.detail {
+        Some(d) if !d.is_empty() => d,
+        _ => {
+            let (code, kind) = protocol_diagnostic_for_sqlstate(e.sqlstate);
+            format!("code={code}; stage={stage}; origin=fedengine; error_kind={kind}")
+        }
+    };
+    let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate.into(), message);
+    info.detail = Some(detail);
+    PgWireError::UserError(Box::new(info))
+}
+
+pub fn pg_error(e: EngineError) -> PgWireError {
+    pg_error_at_stage("query", e)
 }
 pub fn fields(columns: &[ColumnMeta], format: &Format) -> Vec<FieldInfo> {
     columns
@@ -1167,6 +1194,25 @@ mod tests {
             text_value(&tz_dec, PgType::Timetz).unwrap().as_deref(),
             Some("12:34:56.123456+08")
         );
+
+        let PgWireError::UserError(info) =
+            pg_error_at_stage("bind", EngineError::unsupported("nope"))
+        else {
+            panic!("expected UserError");
+        };
+        assert_eq!(info.code, "0A000");
+        assert_eq!(
+            info.detail.as_deref(),
+            Some(
+                "code=FEATURE_NOT_SUPPORTED; stage=bind; origin=fedengine; error_kind=unsupported"
+            )
+        );
+        let PgWireError::UserError(custom) =
+            pg_error(EngineError::new("42P01", "missing").with_detail("custom-detail"))
+        else {
+            panic!("expected UserError");
+        };
+        assert_eq!(custom.detail.as_deref(), Some("custom-detail"));
     }
 }
 

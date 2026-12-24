@@ -433,7 +433,12 @@ fn validate_capabilities_document(
     if !expected_db.is_empty() && !matches!(kind, DataSourceKind::Dameng | DataSourceKind::Hana) {
         let matches_db = if matches!(
             kind,
-            DataSourceKind::Oracle | DataSourceKind::Db2 | DataSourceKind::Kingbasees
+            DataSourceKind::Oracle
+                | DataSourceKind::Db2
+                | DataSourceKind::Kingbasees
+                | DataSourceKind::Sqlserver
+                | DataSourceKind::Mysql
+                | DataSourceKind::Mariadb
         ) {
             observed_db.eq_ignore_ascii_case(expected_db)
         } else {
@@ -531,10 +536,13 @@ fn map_ddl_status_failure(status: &str, state: &str, stage: &str, source_err: &s
     let parsed = decode_source_error(source_err).ok().flatten();
     let explicit_state = (!state.is_empty()).then(|| crate::error::map_sqlstate(state));
     let sqlstate = if let Some(explicit) = explicit_state.filter(|s| *s != "XX000")
-        && (status == "CONFIRMED_NOT_EXECUTED" || unknown)
+        && status != "COMMITTED"
     {
         let source_mapped = normalized_mutation_source_state(parsed.as_ref(), explicit);
-        if matches!(explicit, "0A000" | "25006" | "42501") || source_mapped == "XX000" {
+        if matches!(explicit, "0A000" | "25006" | "42501")
+            || (unknown && explicit == "08006")
+            || source_mapped == "XX000"
+        {
             explicit
         } else {
             source_mapped
@@ -1121,5 +1129,31 @@ mod tests {
             .sqlstate,
             "25006"
         );
+        for kind in [
+            DataSourceKind::Sqlserver,
+            DataSourceKind::Mysql,
+            DataSourceKind::Mariadb,
+        ] {
+            let mut cap = cap_base.clone();
+            if kind.is_mysql_family() {
+                cap["namespace_present"] = serde_json::Value::Bool(false);
+                cap["namespace_identity"] = serde_json::Value::String(String::new());
+            }
+            validate_capabilities_document(
+                kind,
+                "crmdb",
+                "",
+                "source_capability",
+                &cap.to_string(),
+            )
+            .unwrap();
+        }
+        let mysql_exists = map_ddl_status_failure(
+            "CONFIRMED_NOT_EXECUTED",
+            "HY000",
+            "source_execute",
+            r#"{"product":"mysql","state":"42S01","code":"1050","message":"Table 't' already exists"}"#,
+        );
+        assert_eq!(mysql_exists.sqlstate, "42P07");
     }
 }

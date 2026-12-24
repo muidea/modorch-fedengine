@@ -288,6 +288,7 @@ pub(super) fn framework_error(e: FrameworkError) -> EngineError {
 pub(super) fn map_sqlstate(code: &str) -> &'static str {
     match code {
         "01000" => "01000",
+        "08001" => "08001",
         "08006" => "08006",
         "08P01" => "08P01",
         "0A000" => "0A000",
@@ -310,6 +311,7 @@ pub(super) fn map_sqlstate(code: &str) -> &'static str {
         "23514" => "23514",
         "25006" => "25006",
         "28000" => "28000",
+        "28P01" => "28P01",
         "3D000" => "3D000",
         "3F000" => "3F000",
         "40001" => "40001",
@@ -325,6 +327,9 @@ pub(super) fn map_sqlstate(code: &str) -> &'static str {
         "42P01" => "42P01",
         "42P07" => "42P07",
         "42P18" => "42P18",
+        "42S01" => "42P07",
+        "42S02" => "42P01",
+        "42S22" => "42703",
         "53200" => "53200",
         "53300" => "53300",
         "54000" => "54000",
@@ -333,6 +338,7 @@ pub(super) fn map_sqlstate(code: &str) -> &'static str {
         "57014" => "57014",
         "57P01" => "57P01",
         "58000" => "58000",
+        "HY008" => "57014",
         _ => "XX000",
     }
 }
@@ -406,6 +412,7 @@ pub(super) fn classify_source_error(product: &str, code: &str, state: &str) -> &
     let mapped = match product.as_str() {
         "mysql" | "mariadb" => match code {
             "1242" => Some("21000"),
+            "1050" => Some("42P07"),
             "1052" => Some("42702"),
             "1054" => Some("42703"),
             "1146" => Some("42P01"),
@@ -700,5 +707,13 @@ mod tests {
         }
         assert_eq!(map_sqlstate("22011"), "22011");
         assert_eq!(map_sqlstate("53200"), "53200");
+        assert_eq!(map_sqlstate("08001"), "08001");
+        assert_eq!(map_sqlstate("28P01"), "28P01");
+        assert_eq!(map_sqlstate("42S01"), "42P07");
+        assert_eq!(map_sqlstate("42S02"), "42P01");
+        assert_eq!(map_sqlstate("42S22"), "42703");
+        assert_eq!(map_sqlstate("HY008"), "57014");
+        assert_eq!(classify_source_error("mysql", "1050", "42S01"), "42P07");
+        assert_eq!(classify_source_error("odbc", "", "42S01"), "42P07");
     }
 }

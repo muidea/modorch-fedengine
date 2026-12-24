@@ -15,6 +15,7 @@ pub struct EngineError {
     pub sqlstate: &'static str,
     pub message: String,
     pub outcome_unknown: bool,
+    pub detail: Option<String>,
 }
 impl EngineError {
     pub fn new(sqlstate: &'static str, message: impl Into<String>) -> Self {
@@ -22,6 +23,7 @@ impl EngineError {
             sqlstate,
             message: message.into(),
             outcome_unknown: false,
+            detail: None,
         }
     }
     pub fn unsupported(message: impl Into<String>) -> Self {
@@ -35,6 +37,13 @@ impl EngineError {
     }
     pub fn unknown(mut self) -> Self {
         self.outcome_unknown = true;
+        self
+    }
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        let d = detail.into();
+        if !d.is_empty() {
+            self.detail = Some(d);
+        }
         self
     }
 }
@@ -104,6 +113,25 @@ impl DataSourceKind {
             self,
             Self::Oracle | Self::Sqlserver | Self::Dameng | Self::Db2 | Self::Hana
         )
+    }
+    pub fn ddl_case_insensitive(self) -> bool {
+        matches!(
+            self,
+            Self::Oracle
+                | Self::Sqlserver
+                | Self::Mysql
+                | Self::Mariadb
+                | Self::Dameng
+                | Self::Db2
+                | Self::Hana
+        )
+    }
+    pub fn same_ddl_ident(self, a: &str, b: &str) -> bool {
+        if self.ddl_case_insensitive() {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

@@ -35,6 +35,25 @@ pub fn rewrite_with_temporal_context(
     session_timezone: &str,
     mysql_tz_available: Option<bool>,
 ) -> Result<String> {
+    rewrite_with_temporal_and_case_context(
+        sql,
+        sources,
+        definitions,
+        session_timezone,
+        mysql_tz_available,
+        &BTreeMap::new(),
+    )
+}
+
+/// Timezone- and remote-column-casing-aware pushdown rewriter.
+pub fn rewrite_with_temporal_and_case_context(
+    sql: &str,
+    sources: &BTreeSet<DataSourceId>,
+    definitions: &[DataSourceDefinition],
+    session_timezone: &str,
+    mysql_tz_available: Option<bool>,
+    remote_table_columns: &BTreeMap<String, Vec<String>>,
+) -> Result<String> {
     let mut statements = Analyzer::parse(sql)?;
     if statements.len() != 1 {
         return Ok(sql.to_string());
@@ -105,11 +124,12 @@ pub fn rewrite_with_temporal_context(
         && sources.len() == 1
         && let Some(id) = sources.iter().next()
         && let Some(source) = definitions.iter().find(|d| &d.id == id)
-        && let Some(rewritten) = crate::temporal_pushdown::try_rewrite(
+        && let Some(rewritten) = crate::temporal_pushdown::try_rewrite_with_cases(
             query,
             source,
             session_timezone,
             mysql_tz_available,
+            remote_table_columns,
         )?
     {
         return wrap_explain(rewritten, statements);

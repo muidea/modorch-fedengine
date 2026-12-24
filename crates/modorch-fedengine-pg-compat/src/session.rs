@@ -108,12 +108,119 @@ pub fn effective_path(session: &SessionContext, scope: &MetadataScope) -> Vec<St
     }
     result
 }
-fn canonical_setting_name(raw: &str) -> String {
+pub fn canonical_setting_name(raw: &str) -> String {
     match raw.to_ascii_lowercase().as_str() {
         "time.zone" => "timezone".to_string(),
         "transaction.isolation.level" => "transaction_isolation".to_string(),
         other => other.to_string(),
     }
+}
+
+pub fn setting_display_name(raw: &str) -> String {
+    let canon = canonical_setting_name(raw);
+    if canon == "timezone" {
+        "TimeZone".to_string()
+    } else {
+        canon
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgSettingEntry {
+    pub name: &'static str,
+    pub setting: String,
+    pub description: &'static str,
+}
+
+/// Ordered PostgreSQL GUC entries exposed consistently by `SHOW ALL` across PGWire and HTTP.
+pub fn default_setting_entries(
+    session: &SessionContext,
+    scope: &MetadataScope,
+    read_only_override: Option<bool>,
+) -> Vec<PgSettingEntry> {
+    const DEFINITIONS: &[(&str, &str)] = &[
+        (
+            "application_name",
+            "Sets the application name to be reported in statistics and logs.",
+        ),
+        (
+            "client_encoding",
+            "Sets the client's character set encoding.",
+        ),
+        (
+            "client_min_messages",
+            "Sets the message levels that are sent to the client.",
+        ),
+        (
+            "datestyle",
+            "Sets the display format for date and time values.",
+        ),
+        (
+            "default_transaction_isolation",
+            "Sets the transaction isolation level of each new transaction.",
+        ),
+        (
+            "default_transaction_read_only",
+            "Sets the default read-only status of new transactions.",
+        ),
+        (
+            "extra_float_digits",
+            "Sets the number of digits displayed for floating-point values.",
+        ),
+        (
+            "integer_datetimes",
+            "Shows whether datetimes are integer based.",
+        ),
+        ("max_index_keys", "Shows the maximum number of index keys."),
+        (
+            "search_path",
+            "Sets the schema search order for names that are not schema-qualified.",
+        ),
+        (
+            "server_encoding",
+            "Shows the server (database) character set encoding.",
+        ),
+        ("server_version", "Shows the server version."),
+        (
+            "server_version_num",
+            "Shows the server version as an integer.",
+        ),
+        (
+            "standard_conforming_strings",
+            "Causes '...' strings to treat backslashes literally.",
+        ),
+        (
+            "timezone",
+            "Sets the time zone for displaying and interpreting time stamps.",
+        ),
+        (
+            "transaction_isolation",
+            "Sets the current transaction's isolation level.",
+        ),
+        (
+            "transaction_read_only",
+            "Sets the current transaction's read-only status.",
+        ),
+    ];
+    DEFINITIONS
+        .iter()
+        .filter_map(|(name, desc)| {
+            let val = if let Some(ro) = read_only_override
+                && matches!(
+                    *name,
+                    "transaction_read_only" | "default_transaction_read_only"
+                ) {
+                if ro { "on" } else { "off" }.to_string()
+            } else {
+                setting(session, scope, name).ok()?
+            };
+            Some(PgSettingEntry {
+                name,
+                setting: val,
+                description: desc,
+            })
+        })
+        .collect()
 }
 
 /// Returns the active session timezone from `session.settings`, defaulting to UTC.
@@ -158,6 +265,7 @@ pub fn setting(session: &SessionContext, scope: &MetadataScope, name: &str) -> R
         "client_min_messages" => "notice",
         "transaction_isolation" | "default_transaction_isolation" => "read committed",
         "transaction_read_only" | "default_transaction_read_only" => "off",
+        "max_index_keys" => "32",
         _ => {
             return Err(EngineError::new(
                 "42704",
@@ -666,6 +774,22 @@ mod tests {
             set_config_timezone_query("SELECT set_config('application_name', 'x', false)", &base)
                 .unwrap()
                 .is_none()
+        );
+
+        let entries = default_setting_entries(&base, &MetadataScope::default(), Some(true));
+        let names: Vec<_> = entries.iter().map(|e| e.name).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted);
+        assert!(names.contains(&"timezone"));
+        assert!(names.contains(&"max_index_keys"));
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.name == "transaction_read_only")
+                .unwrap()
+                .setting,
+            "on"
         );
     }
 }

@@ -282,8 +282,7 @@ impl Analyzer {
                 }
                 let object = self.bind(&names[0], *object_type == ObjectType::Schema)?;
                 if *object_type == ObjectType::Index {
-                    let candidates: Vec<_> =
-                        self.indexes.iter().filter(|i| i.index == object).collect();
+                    let candidates = self.matching_indexes(&object);
                     if candidates.len() > 1 || (candidates.is_empty() && !*if_exists) {
                         return Err(EngineError::new(
                             "42704",
@@ -310,7 +309,7 @@ impl Analyzer {
                             key_orders: vec![],
                             unique: false,
                             create: false,
-                            if_exists: true,
+                            if_exists: *if_exists,
                         });
                         primary = Some(if table.is_some() {
                             owner_table
@@ -324,10 +323,13 @@ impl Analyzer {
                                 "constraint/protected indexes cannot be dropped",
                             ));
                         }
-                        if let Some(t) = table
-                            && self.bind(t, false)? != owner.table
-                        {
-                            return Err(EngineError::denied("index and supplied table disagree"));
+                        if let Some(t) = table {
+                            let supplied = self.bind(t, false)?;
+                            if !self.same_ddl_object(&supplied, &owner.table) {
+                                return Err(EngineError::denied(
+                                    "index and supplied table disagree",
+                                ));
+                            }
                         }
                         binder.objects.insert(owner.table.clone());
                         index = Some(IndexIntent {
@@ -527,8 +529,7 @@ impl Analyzer {
                 operation: AlterIndexOperation::RenameIndex { .. },
             } => {
                 let object = self.bind(name, false)?;
-                let candidates: Vec<_> =
-                    self.indexes.iter().filter(|i| i.index == object).collect();
+                let candidates = self.matching_indexes(&object);
                 if candidates.len() != 1 {
                     return Err(EngineError::new(
                         "42704",
@@ -654,9 +655,29 @@ impl Analyzer {
         })
     }
 
+    fn matching_indexes(&self, object: &ObjectRef) -> Vec<&IndexOwner> {
+        self.indexes
+            .iter()
+            .filter(|i| self.same_ddl_object(&i.index, object))
+            .collect()
+    }
+
+    fn same_ddl_object(&self, a: &ObjectRef, b: &ObjectRef) -> bool {
+        if a.source != b.source || a.catalog != b.catalog {
+            return false;
+        }
+        match self.sources.iter().find(|s| s.id == a.source) {
+            Some(src) => {
+                src.kind.same_ddl_ident(&a.schema, &b.schema)
+                    && src.kind.same_ddl_ident(&a.name, &b.name)
+            }
+            None => a == b,
+        }
+    }
+
     fn analyze_reindex(&self, name: &ObjectName) -> Result<Analysis> {
         let object = self.bind(name, false)?;
-        let candidates: Vec<_> = self.indexes.iter().filter(|i| i.index == object).collect();
+        let candidates = self.matching_indexes(&object);
         if candidates.len() != 1 {
             return Err(EngineError::new(
                 "42704",

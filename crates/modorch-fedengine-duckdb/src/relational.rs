@@ -373,43 +373,66 @@ fn apply_atomic(
     }
     result
 }
-fn pg_queries(version: u32, condition: &str) -> Vec<(&'static str, String)> {
-    let identity = if version >= 100000 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PgCapabilities {
+    attidentity: bool,
+    attgenerated: bool,
+    indnkeyatts: bool,
+    indnullsnotdistinct: bool,
+    relallvisible: bool,
+    stats_inherited: bool,
+    collation: bool,
+}
+impl PgCapabilities {
+    fn from_version(version: u32) -> Self {
+        Self {
+            attidentity: version >= 100000,
+            attgenerated: version >= 120000,
+            indnkeyatts: version >= 110000,
+            indnullsnotdistinct: version >= 150000,
+            relallvisible: version >= 90200,
+            stats_inherited: version >= 100000,
+            collation: version >= 90100,
+        }
+    }
+}
+fn pg_queries(caps: PgCapabilities, condition: &str) -> Vec<(&'static str, String)> {
+    let identity = if caps.attidentity {
         "nullif(a.attidentity::text,'')"
     } else {
         "NULL::text"
     };
-    let generated = if version >= 120000 {
+    let generated = if caps.attgenerated {
         "CASE WHEN COALESCE(octet_length(a.attgenerated::text),0)>0 THEN pg_get_expr(d.adbin,d.adrelid) END"
     } else {
         "NULL::text"
     };
-    let default = if version >= 120000 {
+    let default = if caps.attgenerated {
         "CASE WHEN COALESCE(octet_length(a.attgenerated::text),0)=0 THEN pg_get_expr(d.adbin,d.adrelid) END"
     } else {
         "pg_get_expr(d.adbin,d.adrelid)"
     };
-    let keys = if version >= 110000 {
+    let keys = if caps.indnkeyatts {
         "i.indnkeyatts"
     } else {
         "i.indnatts"
     };
-    let nulls = if version >= 150000 {
+    let nulls = if caps.indnullsnotdistinct {
         "i.indnullsnotdistinct"
     } else {
         "false"
     };
-    let all_visible = if version >= 90200 {
+    let all_visible = if caps.relallvisible {
         "c.relallvisible"
     } else {
         "NULL::int"
     };
-    let inherited_filter = if version >= 100000 {
+    let inherited_filter = if caps.stats_inherited {
         " AND NOT s.inherited"
     } else {
         ""
     };
-    let (collation_col, collation_join) = if version >= 90100 {
+    let (collation_col, collation_join) = if caps.collation {
         (
             "coll.collname",
             " LEFT JOIN LATERAL unnest(i.indcollation) WITH ORDINALITY co(value,ord) ON co.ord=k.ord LEFT JOIN pg_collation coll ON coll.oid=co.value",
@@ -421,49 +444,49 @@ fn pg_queries(version: u32, condition: &str) -> Vec<(&'static str, String)> {
         (
             "storage",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('main_bytes',pg_relation_size(c.oid,'main'),'fsm_bytes',pg_relation_size(c.oid,'fsm'),'vm_bytes',pg_relation_size(c.oid,'vm'),'init_bytes',pg_relation_size(c.oid,'init'),'table_bytes',pg_table_size(c.oid),'indexes_bytes',pg_indexes_size(c.oid),'total_bytes',pg_total_relation_size(c.oid))::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND {condition} ORDER BY 1,2"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('main_bytes',pg_relation_size(c.oid,'main'),'fsm_bytes',pg_relation_size(c.oid,'fsm'),'vm_bytes',pg_relation_size(c.oid,'vm'),'init_bytes',pg_relation_size(c.oid,'init'),'table_bytes',pg_table_size(c.oid),'indexes_bytes',pg_indexes_size(c.oid),'total_bytes',pg_total_relation_size(c.oid))::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND {condition} ORDER BY 1,2"
             ),
         ),
         (
             "activity",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('seq_scan',s.seq_scan,'seq_tup_read',s.seq_tup_read,'idx_scan',s.idx_scan,'idx_tup_fetch',s.idx_tup_fetch,'n_tup_ins',s.n_tup_ins,'n_tup_upd',s.n_tup_upd,'n_tup_del',s.n_tup_del,'n_tup_hot_upd',s.n_tup_hot_upd,'n_live_tup',s.n_live_tup,'n_dead_tup',s.n_dead_tup)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_stat_all_tables s ON s.relid=c.oid WHERE c.relkind IN ('r','v','m','f','p') AND {condition} ORDER BY 1,2"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('seq_scan',s.seq_scan,'seq_tup_read',s.seq_tup_read,'idx_scan',s.idx_scan,'idx_tup_fetch',s.idx_tup_fetch,'n_tup_ins',s.n_tup_ins,'n_tup_upd',s.n_tup_upd,'n_tup_del',s.n_tup_del,'n_tup_hot_upd',s.n_tup_hot_upd,'n_live_tup',s.n_live_tup,'n_dead_tup',s.n_dead_tup)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_stat_all_tables s ON s.relid=c.oid WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND {condition} ORDER BY 1,2"
             ),
         ),
         (
             "statistics",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('estimated_rows',c.reltuples,'pages',c.relpages,'all_visible_pages',{all_visible})::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND {condition} ORDER BY 1,2"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('estimated_rows',c.reltuples,'pages',c.relpages,'all_visible_pages',{all_visible})::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND {condition} ORDER BY 1,2"
             ),
         ),
         (
             "details",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('source_id',c.oid::text,'comment',dt.description,'dependencies',CASE WHEN c.relkind IN ('v','m') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite xr JOIN pg_catalog.pg_depend xd ON xd.classid='pg_catalog.pg_rewrite'::regclass AND xd.objid=xr.oid WHERE xr.ev_class=c.oid AND xd.refclassid<>'pg_catalog.pg_class'::regclass AND xd.deptype='n') THEN coalesce((SELECT json_agg(json_build_object('schema',dn.nspname,'table',dc.relname)) FROM (SELECT DISTINCT d.refobjid FROM pg_catalog.pg_rewrite rw JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_rewrite'::regclass AND d.objid=rw.oid AND d.refclassid='pg_catalog.pg_class'::regclass WHERE rw.ev_class=c.oid AND d.refobjid<>c.oid) deps JOIN pg_catalog.pg_class dc ON dc.oid=deps.refobjid JOIN pg_catalog.pg_namespace dn ON dn.oid=dc.relnamespace),'[]'::json) END,'_definition',CASE WHEN c.relkind IN ('v','m') THEN pg_get_viewdef(c.oid,false) END)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_catalog.pg_description dt ON dt.objoid=c.oid AND dt.classoid='pg_catalog.pg_class'::regclass AND dt.objsubid=0 WHERE c.relkind IN ('r','v','m','f','p') AND {condition} ORDER BY 1,2"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('source_id',c.oid::text,'comment',dt.description,'dependencies',CASE WHEN c.relkind IN ('v','m') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite xr JOIN pg_catalog.pg_depend xd ON xd.classid='pg_catalog.pg_rewrite'::regclass AND xd.objid=xr.oid WHERE xr.ev_class=c.oid AND xd.refclassid<>'pg_catalog.pg_class'::regclass AND xd.deptype='n') THEN coalesce((SELECT json_agg(json_build_object('schema',dn.nspname,'table',dc.relname)) FROM (SELECT DISTINCT d.refobjid FROM pg_catalog.pg_rewrite rw JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_rewrite'::regclass AND d.objid=rw.oid AND d.refclassid='pg_catalog.pg_class'::regclass WHERE rw.ev_class=c.oid AND d.refobjid<>c.oid) deps JOIN pg_catalog.pg_class dc ON dc.oid=deps.refobjid JOIN pg_catalog.pg_namespace dn ON dn.oid=dc.relnamespace),'[]'::json) END,'_definition',CASE WHEN c.relkind IN ('v','m') THEN pg_get_viewdef(c.oid,false) END)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_catalog.pg_description dt ON dt.objoid=c.oid AND dt.classoid='pg_catalog.pg_class'::regclass AND dt.objsubid=0 WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND {condition} ORDER BY 1,2"
             ),
         ),
         (
             "column_statistics",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('name',a.attname,'null_frac',s.null_frac,'avg_width',s.avg_width,'n_distinct',s.n_distinct)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_stats s ON s.schemaname=n.nspname AND s.tablename=c.relname AND s.attname=a.attname{inherited_filter} WHERE c.relkind IN ('r','v','m','f','p') AND a.attnum>0 AND NOT a.attisdropped AND {condition} ORDER BY 1,2,a.attnum"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('name',a.attname,'null_frac',s.null_frac,'avg_width',s.avg_width,'n_distinct',s.n_distinct)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_stats s ON s.schemaname=n.nspname AND s.tablename=c.relname AND s.attname=a.attname{inherited_filter} WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND a.attnum>0 AND NOT a.attisdropped AND {condition} ORDER BY 1,2,a.attnum"
             ),
         ),
         (
             "column_properties",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('name',a.attname,'_definition_safe',NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend xd WHERE xd.classid='pg_catalog.pg_attrdef'::regclass AND xd.objid=d.oid AND xd.deptype='n' AND NOT (xd.refclassid='pg_catalog.pg_class'::regclass AND xd.refobjid=c.oid)),'source_id',a.attnum::text,'identity',{identity},'_default',{default},'_generated',{generated},'comment',dc.description)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum LEFT JOIN pg_catalog.pg_description dc ON dc.objoid=c.oid AND dc.classoid='pg_catalog.pg_class'::regclass AND dc.objsubid=a.attnum WHERE c.relkind IN ('r','v','m','f','p') AND a.attnum>0 AND NOT a.attisdropped AND {condition} ORDER BY 1,2,a.attnum"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('name',a.attname,'_definition_safe',NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend xd WHERE xd.classid='pg_catalog.pg_attrdef'::regclass AND xd.objid=d.oid AND xd.deptype='n' AND NOT (xd.refclassid='pg_catalog.pg_class'::regclass AND xd.refobjid=c.oid)),'source_id',a.attnum::text,'identity',{identity},'_default',{default},'_generated',{generated},'comment',dc.description)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum LEFT JOIN pg_catalog.pg_description dc ON dc.objoid=c.oid AND dc.classoid='pg_catalog.pg_class'::regclass AND dc.objsubid=a.attnum WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND a.attnum>0 AND NOT a.attisdropped AND {condition} ORDER BY 1,2,a.attnum"
             ),
         ),
         (
             "constraints",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('_definition_safe',NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid='pg_constraint'::regclass AND xd.objid=x.oid AND xd.deptype='n' AND NOT (xd.refclassid='pg_class'::regclass AND xd.refobjid IN (c.oid,x.confrelid))),'source_id',x.oid::text,'name',x.conname,'kind',x.contype::text,'backing_index',ic.relname,'deferrable',x.condeferrable,'initially_deferred',x.condeferred,'validated',x.convalidated,'enforced',true,'_definition',pg_get_constraintdef(x.oid,false),'position',k.ord,'column',a.attname,'referenced_schema',rn.nspname,'referenced_table',rc.relname,'referenced_column',ra.attname,'on_update',x.confupdtype::text,'on_delete',x.confdeltype::text,'match_type',x.confmatchtype::text)::text FROM pg_constraint x JOIN pg_class c ON c.oid=x.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_class ic ON ic.oid=x.conindid LEFT JOIN LATERAL unnest(x.conkey) WITH ORDINALITY k(num,ord) ON true LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num LEFT JOIN LATERAL unnest(x.confkey) WITH ORDINALITY rk(num,ord) ON rk.ord=k.ord LEFT JOIN pg_class rc ON rc.oid=x.confrelid LEFT JOIN pg_namespace rn ON rn.oid=rc.relnamespace LEFT JOIN pg_attribute ra ON ra.attrelid=rc.oid AND ra.attnum=rk.num WHERE x.contype IN ('p','u','f','c') AND {condition} ORDER BY 1,2,x.conname,k.ord"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('_definition_safe',NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid='pg_constraint'::regclass AND xd.objid=x.oid AND xd.deptype='n' AND NOT (xd.refclassid='pg_class'::regclass AND xd.refobjid IN (c.oid,x.confrelid))),'source_id',x.oid::text,'name',x.conname,'kind',x.contype::text,'backing_index',ic.relname,'deferrable',x.condeferrable,'initially_deferred',x.condeferred,'validated',x.convalidated,'enforced',true,'_definition',pg_get_constraintdef(x.oid,false),'position',k.ord,'column',a.attname,'referenced_schema',rn.nspname,'referenced_table',rc.relname,'referenced_column',ra.attname,'on_update',x.confupdtype::text,'on_delete',x.confdeltype::text,'match_type',x.confmatchtype::text)::text FROM pg_constraint x JOIN pg_class c ON c.oid=x.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_class ic ON ic.oid=x.conindid LEFT JOIN LATERAL unnest(x.conkey) WITH ORDINALITY k(num,ord) ON true LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num LEFT JOIN LATERAL unnest(x.confkey) WITH ORDINALITY rk(num,ord) ON rk.ord=k.ord LEFT JOIN pg_class rc ON rc.oid=x.confrelid LEFT JOIN pg_namespace rn ON rn.oid=rc.relnamespace LEFT JOIN pg_attribute ra ON ra.attrelid=rc.oid AND ra.attnum=rk.num WHERE x.contype IN ('p','u','f','c') AND c.relpersistence <> 't' AND {condition} ORDER BY 1,2,x.conname,k.ord"
             ),
         ),
         (
             "indexes",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('_definition_safe',NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid='pg_class'::regclass AND xd.objid=i.indexrelid AND xd.deptype='n' AND NOT (xd.refclassid='pg_class'::regclass AND xd.refobjid=c.oid)),'source_id',i.indexrelid::text,'storage',json_build_object('main_bytes',pg_relation_size(ic.oid,'main'),'fsm_bytes',pg_relation_size(ic.oid,'fsm'),'vm_bytes',pg_relation_size(ic.oid,'vm'),'init_bytes',pg_relation_size(ic.oid,'init'),'table_bytes',pg_table_size(ic.oid),'indexes_bytes',pg_indexes_size(ic.oid),'total_bytes',pg_total_relation_size(ic.oid)),'activity',json_build_object('idx_scan',st.idx_scan,'idx_tup_read',st.idx_tup_read,'idx_tup_fetch',st.idx_tup_fetch),'name',ic.relname,'method',am.amname,'unique',i.indisunique,'primary',i.indisprimary,'valid',i.indisvalid,'enabled',i.indisready,'nulls_not_distinct',{nulls},'_definition',pg_get_indexdef(i.indexrelid),'_predicate',pg_get_expr(i.indpred,i.indrelid),'position',k.ord,'included',k.ord>{keys},'column',a.attname,'_expression',pg_get_indexdef(i.indexrelid,k.ord::int,true),'descending',CASE WHEN am.amname='btree' THEN (coalesce(opt.value,0)&1)<>0 END,'nulls_first',CASE WHEN am.amname='btree' THEN (coalesce(opt.value,0)&2)<>0 END,'collation',{collation_col},'operator_class',opc.opcname)::text FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_class ic ON ic.oid=i.indexrelid LEFT JOIN pg_stat_all_indexes st ON st.indexrelid=ic.oid JOIN pg_am am ON am.oid=ic.relam JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(num,ord) ON true LEFT JOIN LATERAL unnest(i.indoption) WITH ORDINALITY opt(value,ord) ON opt.ord=k.ord{collation_join} LEFT JOIN LATERAL unnest(i.indclass) WITH ORDINALITY op(value,ord) ON op.ord=k.ord LEFT JOIN pg_opclass opc ON opc.oid=op.value LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num WHERE {condition} ORDER BY 1,2,ic.relname,k.ord"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('_definition_safe',NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid='pg_class'::regclass AND xd.objid=i.indexrelid AND xd.deptype='n' AND NOT (xd.refclassid='pg_class'::regclass AND xd.refobjid=c.oid)),'source_id',i.indexrelid::text,'storage',json_build_object('main_bytes',pg_relation_size(ic.oid,'main'),'fsm_bytes',pg_relation_size(ic.oid,'fsm'),'vm_bytes',pg_relation_size(ic.oid,'vm'),'init_bytes',pg_relation_size(ic.oid,'init'),'table_bytes',pg_table_size(ic.oid),'indexes_bytes',pg_indexes_size(ic.oid),'total_bytes',pg_total_relation_size(ic.oid)),'activity',json_build_object('idx_scan',st.idx_scan,'idx_tup_read',st.idx_tup_read,'idx_tup_fetch',st.idx_tup_fetch),'name',ic.relname,'method',am.amname,'unique',i.indisunique,'primary',i.indisprimary,'valid',i.indisvalid,'enabled',i.indisready,'nulls_not_distinct',{nulls},'_definition',pg_get_indexdef(i.indexrelid),'_predicate',pg_get_expr(i.indpred,i.indrelid),'position',k.ord,'included',k.ord>{keys},'column',a.attname,'_expression',pg_get_indexdef(i.indexrelid,k.ord::int,true),'descending',CASE WHEN am.amname='btree' THEN (coalesce(opt.value,0)&1)<>0 END,'nulls_first',CASE WHEN am.amname='btree' THEN (coalesce(opt.value,0)&2)<>0 END,'collation',{collation_col},'operator_class',opc.opcname)::text FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_class ic ON ic.oid=i.indexrelid LEFT JOIN pg_stat_all_indexes st ON st.indexrelid=ic.oid JOIN pg_am am ON am.oid=ic.relam JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(num,ord) ON true LEFT JOIN LATERAL unnest(i.indoption) WITH ORDINALITY opt(value,ord) ON opt.ord=k.ord{collation_join} LEFT JOIN LATERAL unnest(i.indclass) WITH ORDINALITY op(value,ord) ON op.ord=k.ord LEFT JOIN pg_opclass opc ON opc.oid=op.value LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num WHERE c.relpersistence <> 't' AND {condition} ORDER BY 1,2,ic.relname,k.ord"
             ),
         ),
     ]
@@ -593,10 +616,37 @@ pub(super) fn capture(
         .map_err(engine_error)?;
     let mut mysql_checks = false;
     let queries = if source.kind.is_postgres_family() {
+        let ver_num: u32 = version
+            .parse()
+            .map_err(|_| EngineError::new("55000", "invalid PostgreSQL capability version"))?;
+        let mut caps = PgCapabilities::from_version(ver_num);
+        let pg_probe_sql = "SELECT c.relname::text, a.attname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'pg_catalog' AND NOT a.attisdropped AND ((c.relname = 'pg_attribute' AND a.attname IN ('attidentity', 'attgenerated')) OR (c.relname = 'pg_index' AND a.attname IN ('indnkeyatts', 'indnullsnotdistinct')))";
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT * FROM {}_query({}, {})",
+                source.kind.extension(),
+                quote_literal(&source.catalog_alias),
+                quote_literal(pg_probe_sql)
+            ))
+            .map_err(engine_error)?;
+        let mut r = stmt.query([]).map_err(engine_error)?;
+        caps.attidentity = false;
+        caps.attgenerated = false;
+        caps.indnkeyatts = false;
+        caps.indnullsnotdistinct = false;
+        while let Some(row) = r.next().map_err(engine_error)? {
+            let rel = crate::error::metadata_text(row, 0)?;
+            let att = crate::error::metadata_text(row, 1)?;
+            match (rel.as_str(), att.as_str()) {
+                ("pg_attribute", "attidentity") => caps.attidentity = true,
+                ("pg_attribute", "attgenerated") => caps.attgenerated = true,
+                ("pg_index", "indnkeyatts") => caps.indnkeyatts = true,
+                ("pg_index", "indnullsnotdistinct") => caps.indnullsnotdistinct = true,
+                _ => {}
+            }
+        }
         pg_queries(
-            version
-                .parse()
-                .map_err(|_| EngineError::new("55000", "invalid PostgreSQL capability version"))?,
+            caps,
             &format!(
                 "n.nspname IN ({scope}) AND has_schema_privilege(n.oid,'USAGE') AND has_table_privilege(c.oid,'SELECT')"
             ),
@@ -1939,7 +1989,7 @@ mod tests {
 
     #[test]
     fn pg_attgenerated_and_dameng_column_details_follow_fqe_contract() {
-        let qs = pg_queries(160000, "TRUE");
+        let qs = pg_queries(PgCapabilities::from_version(160000), "TRUE");
         let col_props = &qs
             .iter()
             .find(|(k, _)| *k == "column_properties")
@@ -2139,7 +2189,7 @@ mod tests {
 
     #[test]
     fn pg_queries_guard_legacy_greenplum_columns() {
-        let gp = pg_queries(80323, "true");
+        let gp = pg_queries(PgCapabilities::from_version(80323), "true");
         let stats = &gp.iter().find(|(k, _)| *k == "statistics").unwrap().1;
         let col_stats = &gp
             .iter()
@@ -2150,8 +2200,11 @@ mod tests {
         assert!(!stats.contains("c.relallvisible"));
         assert!(!col_stats.contains("s.inherited"));
         assert!(!idxs.contains("pg_collation"));
+        for (_, sql) in &gp {
+            assert!(sql.contains("c.relpersistence <> 't'"), "{sql}");
+        }
 
-        let gp6 = pg_queries(90426, "true");
+        let gp6 = pg_queries(PgCapabilities::from_version(90426), "true");
         let gp6_stats = &gp6.iter().find(|(k, _)| *k == "statistics").unwrap().1;
         let gp6_col_stats = &gp6
             .iter()
@@ -2162,5 +2215,26 @@ mod tests {
         assert!(gp6_stats.contains("c.relallvisible"));
         assert!(!gp6_col_stats.contains("s.inherited"));
         assert!(gp6_idxs.contains("pg_collation"));
+
+        // Multi-row capability flags can disable features even when version >= 120000 (e.g. KingbaseES).
+        let kb = pg_queries(
+            PgCapabilities {
+                attidentity: true,
+                attgenerated: false,
+                indnkeyatts: true,
+                indnullsnotdistinct: false,
+                relallvisible: true,
+                stats_inherited: true,
+                collation: true,
+            },
+            "true",
+        );
+        let kb_cols = &kb
+            .iter()
+            .find(|(k, _)| *k == "column_properties")
+            .unwrap()
+            .1;
+        assert!(kb_cols.contains("a.attidentity"));
+        assert!(!kb_cols.contains("a.attgenerated"));
     }
 }

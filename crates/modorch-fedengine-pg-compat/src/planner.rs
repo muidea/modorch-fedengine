@@ -847,6 +847,31 @@ pub fn plan_with_parameters(
     }
     if let Statement::ShowVariable { variable } = &statement {
         let name = variable.iter().map(ident).collect::<Vec<_>>().join(".");
+        if name.eq_ignore_ascii_case("all") {
+            let entries = crate::default_setting_entries(session, scope, None);
+            let sql = entries
+                .into_iter()
+                .map(|entry| {
+                    format!(
+                        "SELECT {}::VARCHAR AS name, {}::VARCHAR AS setting, {}::VARCHAR AS description",
+                        quote_literal(entry.name),
+                        quote_literal(&entry.setting),
+                        quote_literal(entry.description)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" UNION ALL ");
+            return Ok(CompatibilityPlan::Metadata(MetadataPlan {
+                sql,
+                columns: vec![
+                    Some(ColumnMeta::new("name", PgType::Text)),
+                    Some(ColumnMeta::new("setting", PgType::Text)),
+                    Some(ColumnMeta::new("description", PgType::Text)),
+                ],
+                command: "SHOW".into(),
+                parameter_types: BTreeMap::new(),
+            }));
+        }
         return Ok(CompatibilityPlan::Metadata(MetadataPlan {
             sql: format!(
                 "SELECT {} AS {}",
@@ -1568,7 +1593,11 @@ impl Rewrite<'_> {
             }
             let duck = match ty.as_str() {
                 "oid" | "regclass" | "regtype" | "regproc" | "xid" => Some("UINTEGER"),
-                "name" | "\"char\"" | "pg_node_tree" => Some("VARCHAR"),
+                "name"
+                | "pg_catalog.name"
+                | "\"char\""
+                | "pg_catalog.\"char\""
+                | "pg_node_tree" => Some("VARCHAR"),
                 "int2vector" => Some("SMALLINT[]"),
                 "oidvector" => Some("UINTEGER[]"),
                 "pg_catalog.json" | "pg_catalog.\"json\"" => Some("JSON"),
@@ -2283,5 +2312,31 @@ mod tests {
         assert!(plan.sql.contains("double precision"), "{}", plan.sql);
         assert!(!plan.sql.contains("pg_catalog.json"), "{}", plan.sql);
         assert!(plan.sql.contains("AS JSON"), "{}", plan.sql);
+
+        let CompatibilityPlan::Metadata(show_all) =
+            plan_compatibility("SHOW ALL", &session, &scope, 1).unwrap()
+        else {
+            panic!("not metadata");
+        };
+        assert_eq!(show_all.command, "SHOW");
+        assert_eq!(show_all.columns.len(), 3);
+        assert!(show_all.sql.contains("'max_index_keys'"));
+        assert!(show_all.sql.contains("'timezone'"));
+
+        let CompatibilityPlan::Metadata(cast_name) = plan_compatibility(
+            "SELECT CAST(relname AS pg_catalog.name) FROM pg_class",
+            &session,
+            &scope,
+            1,
+        )
+        .unwrap() else {
+            panic!("not metadata");
+        };
+        assert!(
+            !cast_name.sql.contains("pg_catalog.name"),
+            "{}",
+            cast_name.sql
+        );
+        assert!(cast_name.sql.contains("AS VARCHAR"), "{}", cast_name.sql);
     }
 }

@@ -419,11 +419,11 @@ fn read_core(
     let query = if source.kind.is_postgres_family() {
         scoped_query(
             source,
-            "SELECT n.nspname AS table_schema,c.relname AS table_name,CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'BASE TABLE' END AS table_type,c.oid::text AS source_id FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_table_privilege(current_user,c.oid,'SELECT') ORDER BY n.nspname,c.relname",
+            "SELECT n.nspname AS table_schema,c.relname AS table_name,CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'BASE TABLE' END AS table_type,c.oid::text AS source_id FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_table_privilege(current_user,c.oid,'SELECT') ORDER BY n.nspname,c.relname",
         )
     } else if source.kind == DataSourceKind::Oracle {
         format!(
-            "SELECT owner AS table_schema, object_name AS table_name, CASE object_type WHEN 'VIEW' THEN 'VIEW' ELSE 'BASE TABLE' END AS table_type, TO_CHAR(object_id) AS source_id FROM all_objects WHERE object_type IN ('TABLE','VIEW') AND owner IN ({schemas_in}) ORDER BY owner, object_name"
+            "SELECT o.owner AS table_schema, o.object_name AS table_name, CASE o.object_type WHEN 'VIEW' THEN 'VIEW' ELSE 'BASE TABLE' END AS table_type, TO_CHAR(o.object_id) AS source_id FROM all_objects o LEFT JOIN all_tables t ON t.owner = o.owner AND t.table_name = o.object_name WHERE o.object_type IN ('TABLE','VIEW') AND (o.object_type <> 'TABLE' OR COALESCE(t.dropped, 'NO') = 'NO') AND o.owner IN ({schemas_in}) ORDER BY o.owner, o.object_name"
         )
     } else if source.kind == DataSourceKind::Sqlserver {
         if modern_sqlserver {
@@ -469,11 +469,11 @@ fn read_core(
     let query = if source.kind.is_postgres_family() {
         scoped_query(
             source,
-            "SELECT n.nspname AS table_schema,c.relname AS table_name,a.attname AS column_name,a.attnum AS ordinal_position,pg_catalog.format_type(a.atttypid,a.atttypmod) AS data_type,CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid WHERE a.attnum>0 AND NOT a.attisdropped AND c.relkind IN ('r','v','m','f','p') AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_table_privilege(current_user,c.oid,'SELECT') ORDER BY n.nspname,c.relname,a.attnum",
+            "SELECT n.nspname AS table_schema,c.relname AS table_name,a.attname AS column_name,a.attnum AS ordinal_position,pg_catalog.format_type(a.atttypid,a.atttypmod) AS data_type,CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid WHERE a.attnum>0 AND NOT a.attisdropped AND c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_table_privilege(current_user,c.oid,'SELECT') ORDER BY n.nspname,c.relname,a.attnum",
         )
     } else if source.kind == DataSourceKind::Oracle {
         format!(
-            "SELECT owner AS table_schema, table_name, column_name, column_id AS ordinal_position, data_type, CASE WHEN nullable = 'Y' THEN 'YES' ELSE 'NO' END AS is_nullable FROM all_tab_columns WHERE owner IN ({schemas_in}) AND column_id IS NOT NULL ORDER BY owner, table_name, column_id"
+            "SELECT c.owner AS table_schema, c.table_name, c.column_name, c.column_id AS ordinal_position, c.data_type, CASE WHEN c.nullable = 'Y' THEN 'YES' ELSE 'NO' END AS is_nullable FROM all_tab_columns c JOIN all_objects o ON o.owner = c.owner AND o.object_name = c.table_name AND o.object_type IN ('TABLE','VIEW') LEFT JOIN all_tables t ON t.owner = o.owner AND t.table_name = o.table_name WHERE c.owner IN ({schemas_in}) AND c.column_id IS NOT NULL AND (o.object_type <> 'TABLE' OR COALESCE(t.dropped, 'NO') = 'NO') ORDER BY c.owner, c.table_name, c.column_id"
         )
     } else if source.kind == DataSourceKind::Sqlserver {
         if modern_sqlserver {

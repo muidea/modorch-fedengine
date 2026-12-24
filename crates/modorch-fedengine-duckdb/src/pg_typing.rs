@@ -43,8 +43,12 @@ pub(super) fn prepare_query_sql(
             conn,
             pg_adapter_loaded,
             changed: false,
+            error: None,
         };
         resolver.walk_query(query, &[], false);
+        if let Some(err) = resolver.error {
+            return Err(err);
+        }
         changed |= resolver.changed;
     }
     if check_setop && ast_contains_set_op(query) {
@@ -261,10 +265,14 @@ struct BareNumericResolver<'a> {
     conn: &'a Connection,
     pg_adapter_loaded: bool,
     changed: bool,
+    error: Option<EngineError>,
 }
 
 impl<'a> BareNumericResolver<'a> {
     fn walk_query(&mut self, query: &mut Query, enclosing_ctes: &[Cte], enclosing_rec: bool) {
+        if self.error.is_some() {
+            return;
+        }
         let mut combined_ctes: Vec<Cte> = enclosing_ctes.to_vec();
         let mut combined_rec = enclosing_rec;
         if let Some(with) = &mut query.with {
@@ -402,6 +410,9 @@ impl<'a> BareNumericResolver<'a> {
                 ControlFlow::Continue(())
             }
             fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+                if self.outer.error.is_some() {
+                    return ControlFlow::Break(());
+                }
                 if *self.subquery_depth > 0 {
                     return ControlFlow::Continue(());
                 }
@@ -425,6 +436,11 @@ impl<'a> BareNumericResolver<'a> {
                     {
                         *data_type = DataType::Numeric(ExactNumberInfo::PrecisionAndScale(p, 0));
                         self.outer.changed = true;
+                    } else {
+                        self.outer.error = Some(EngineError::unsupported(
+                            "bare numeric cast requires integer input or explicit numeric(p, s)",
+                        ));
+                        return ControlFlow::Break(());
                     }
                 }
                 ControlFlow::Continue(())
@@ -1412,5 +1428,12 @@ mod tests {
                 || group_bare.contains("(38,0)"),
             "expected resolved bare numeric in {group_bare}"
         );
+
+        let non_int_bare =
+            prepare_query_sql(&conn, "SELECT CAST('12.34' AS NUMERIC)", false).unwrap_err();
+        assert_eq!(non_int_bare.sqlstate, "0A000");
+        let float_bare =
+            prepare_query_sql(&conn, "SELECT CAST(1.25::DOUBLE AS DECIMAL)", false).unwrap_err();
+        assert_eq!(float_bare.sqlstate, "0A000");
     }
 }

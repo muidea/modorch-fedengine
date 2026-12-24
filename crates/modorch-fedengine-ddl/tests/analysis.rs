@@ -238,6 +238,7 @@ fn internal_custom_extension_functions_are_denied() {
         "sqlserver_guarded_mutation",
         "sqlserver_relational_metadata",
         "sqlserver_clear_cache",
+        "sqlserver_clear_cache_scoped",
         "sqlserver_query",
         "sqlserver_execute",
         "dameng_crud_metadata",
@@ -246,6 +247,7 @@ fn internal_custom_extension_functions_are_denied() {
         "db2_guarded_mutation",
         "odbc_relational_metadata",
         "odbc_catalog_clear_cache",
+        "odbc_catalog_clear_cache_scoped",
         "odbc_query",
         "odbc_execute",
     ] {
@@ -2257,5 +2259,99 @@ fn mysql_family_pushdown_keeps_casts_arithmetic_regex_order_window_local() {
     assert!(
         rewritten.contains("mysql_query"),
         "expected pushdown for {pushable_sql}, got {rewritten}"
+    );
+}
+
+#[test]
+fn case_insensitive_index_ownership_and_cast_capabilities() {
+    let mut cfg = configuration();
+    cfg.datasources.push(DataSourceDefinition {
+        id: DataSourceId("ora_src".into()),
+        kind: DataSourceKind::Oracle,
+        catalog_alias: "ora_src".into(),
+        namespace: None,
+        secret_ref: "ENV".into(),
+        organization: None,
+        default_schema: "HR".into(),
+        read_only: false,
+        ddl_enabled: true,
+        allowed_schemas: vec!["HR".into()],
+        enabled: true,
+    });
+    let mut analyzer = Analyzer {
+        namespace: None,
+        sources: cfg.datasources.clone(),
+        indexes: vec![
+            IndexOwner {
+                index: ObjectRef {
+                    source: DataSourceId("pg_crm".into()),
+                    catalog: "pg_crm".into(),
+                    schema: "public".into(),
+                    name: "Idx_Mixed".into(),
+                },
+                table: ObjectRef {
+                    source: DataSourceId("pg_crm".into()),
+                    catalog: "pg_crm".into(),
+                    schema: "public".into(),
+                    name: "orders".into(),
+                },
+                protected: false,
+            },
+            IndexOwner {
+                index: ObjectRef {
+                    source: DataSourceId("ora_src".into()),
+                    catalog: "ora_src".into(),
+                    schema: "HR".into(),
+                    name: "IDX_EMP".into(),
+                },
+                table: ObjectRef {
+                    source: DataSourceId("ora_src".into()),
+                    catalog: "ora_src".into(),
+                    schema: "HR".into(),
+                    name: "EMPLOYEES".into(),
+                },
+                protected: false,
+            },
+        ],
+    };
+    // Oracle allows case-insensitive DROP INDEX / ALTER INDEX / REINDEX.
+    assert!(analyzer.analyze("DROP INDEX ora_src.hr.idx_emp").is_ok());
+    assert!(
+        analyzer
+            .analyze("ALTER INDEX ora_src.hr.idx_emp RENAME TO idx_emp_new")
+            .is_ok()
+    );
+    assert!(analyzer.analyze("REINDEX INDEX ora_src.hr.idx_emp").is_ok());
+    // PostgreSQL remains case-sensitive for mixed-case index names.
+    assert!(
+        analyzer
+            .analyze("DROP INDEX pg_crm.public.idx_mixed")
+            .is_err()
+    );
+
+    // Local PG cast capabilities reject pg_catalog.numeric(40,2) & unqualified oid/regclass with 0A000.
+    analyzer.indexes.clear();
+    assert_eq!(
+        analyzer
+            .analyze("SELECT CAST(1 AS pg_catalog.numeric(40, 2))")
+            .unwrap_err()
+            .sqlstate,
+        "0A000"
+    );
+    assert_eq!(
+        analyzer
+            .analyze("SELECT CAST(1 AS pg_catalog.int4(5))")
+            .unwrap_err()
+            .sqlstate,
+        "0A000"
+    );
+    assert_eq!(
+        analyzer.analyze("SELECT 1::oid").unwrap_err().sqlstate,
+        "0A000"
+    );
+    assert!(
+        analyzer
+            .analyze("SELECT CAST('abc' AS pg_catalog.varchar(10))")
+            .is_ok()
     );
 }

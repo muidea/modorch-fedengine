@@ -14,7 +14,10 @@ use modorch_fedengine_pg_compat::{
     SessionTimeZone, parse_session_timezone, parse_timezone_literal_for_at_time_zone,
 };
 use sqlparser::ast::*;
-use std::{collections::BTreeMap, ops::ControlFlow};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
+};
 
 const FMT_YYYYMMDD: &str = "YYYYMMDD";
 const FMT_YYYYMMDD_HYPHEN: &str = "YYYY-MM-DD";
@@ -98,6 +101,11 @@ struct Ctx<'a> {
     windows_tz: String,
     star_target: bool,
     outer_cols: Vec<OuterCol>,
+    col_case_by_relation: BTreeMap<String, BTreeMap<String, String>>,
+    col_exact_by_relation: BTreeMap<String, BTreeSet<String>>,
+    col_case_unqualified: BTreeMap<String, String>,
+    col_exact_any: BTreeSet<String>,
+    table_ref_case: BTreeMap<String, String>,
 }
 
 /// Curated IANA -> Microsoft Windows timezone mapping for SQL Server `AT TIME ZONE`.
@@ -152,7 +160,7 @@ pub fn needs_mysql_tz_probe(sql: &str, session_timezone: &str) -> Option<String>
         },
         _ => return None,
     };
-    if query_contains_temporal_expr(query) {
+    if query_contains_temporal_expr(query) && !query_only_uses_tz_independent_temporal(query) {
         let name = if !tz.display.trim().is_empty() {
             tz.display.trim().to_string()
         } else {
@@ -163,6 +171,52 @@ pub fn needs_mysql_tz_probe(sql: &str, session_timezone: &str) -> Option<String>
         }
     }
     None
+}
+
+/// Returns true when `sql` is a single-statement temporal pushdown candidate for Oracle/Dameng/DB2/HANA.
+pub fn needs_temporal_case_probe(sql: &str) -> bool {
+    let Ok(stmts) = Analyzer::parse(sql) else {
+        return false;
+    };
+    if stmts.len() != 1 {
+        return false;
+    }
+    let query = match &stmts[0] {
+        Statement::Query(q) => q.as_ref(),
+        Statement::Explain { statement, .. } => match statement.as_ref() {
+            Statement::Query(q) => q.as_ref(),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    query_contains_temporal_expr(query)
+}
+
+fn query_only_uses_tz_independent_temporal(query: &Query) -> bool {
+    let mut saw_to_date = false;
+    let mut saw_tz_dependent = false;
+    let _ = visit_expressions(query, |expr| match expr {
+        Expr::AtTimeZone { .. } | Expr::Extract { .. } => {
+            saw_tz_dependent = true;
+            ControlFlow::Break(())
+        }
+        Expr::Function(f) => {
+            if let Some(name) = unqualified_lower(&f.name) {
+                match name.as_str() {
+                    "to_date" => saw_to_date = true,
+                    "timezone" | "to_timestamp" | "date_trunc" | "extract" | "date_part"
+                    | "to_char" => {
+                        saw_tz_dependent = true;
+                        return ControlFlow::Break(());
+                    }
+                    _ => {}
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    saw_to_date && !saw_tz_dependent
 }
 
 pub(crate) fn query_contains_temporal_expr(query: &Query) -> bool {
@@ -190,11 +244,28 @@ pub(crate) fn query_contains_temporal_expr(query: &Query) -> bool {
     .is_break()
 }
 
+#[cfg(test)]
 pub(crate) fn try_rewrite(
     query: &Query,
     source: &DataSourceDefinition,
     session_timezone_raw: &str,
     mysql_tz_available: Option<bool>,
+) -> Result<Option<String>> {
+    try_rewrite_with_cases(
+        query,
+        source,
+        session_timezone_raw,
+        mysql_tz_available,
+        &BTreeMap::new(),
+    )
+}
+
+pub(crate) fn try_rewrite_with_cases(
+    query: &Query,
+    source: &DataSourceDefinition,
+    session_timezone_raw: &str,
+    mysql_tz_available: Option<bool>,
+    remote_table_columns: &BTreeMap<String, Vec<String>>,
 ) -> Result<Option<String>> {
     if !query_contains_temporal_expr(query) {
         return Ok(None);
@@ -209,21 +280,32 @@ pub(crate) fn try_rewrite(
         return Ok(None);
     };
     let family = DialectFamily::from_kind(source.kind);
+    let tz_independent = query_only_uses_tz_independent_temporal(query);
 
     let mysql_tz_spec = if matches!(family, DialectFamily::MySql | DialectFamily::StarRocks) {
-        let Some(spec) = resolve_mysql_tz_spec(&session_tz, mysql_tz_available) else {
-            return Ok(None);
-        };
-        spec
+        if tz_independent {
+            resolve_mysql_tz_spec(&session_tz, mysql_tz_available).unwrap_or_default()
+        } else {
+            let Some(spec) = resolve_mysql_tz_spec(&session_tz, mysql_tz_available) else {
+                return Ok(None);
+            };
+            spec
+        }
     } else {
         String::new()
     };
 
     let windows_tz = if family == DialectFamily::SqlServer {
-        let Some(win) = resolve_sqlserver_tz(&session_tz) else {
-            return Ok(None);
-        };
-        win.to_string()
+        if tz_independent {
+            resolve_sqlserver_tz(&session_tz)
+                .unwrap_or("UTC")
+                .to_string()
+        } else {
+            let Some(win) = resolve_sqlserver_tz(&session_tz) else {
+                return Ok(None);
+            };
+            win.to_string()
+        }
     } else {
         String::new()
     };
@@ -249,7 +331,7 @@ pub(crate) fn try_rewrite(
         return Ok(None);
     };
 
-    let ctx = Ctx {
+    let mut ctx = Ctx {
         kind: source.kind,
         family,
         session_tz: &session_tz,
@@ -258,7 +340,13 @@ pub(crate) fn try_rewrite(
         windows_tz,
         star_target,
         outer_cols,
+        col_case_by_relation: BTreeMap::new(),
+        col_exact_by_relation: BTreeMap::new(),
+        col_case_unqualified: BTreeMap::new(),
+        col_exact_any: BTreeSet::new(),
+        table_ref_case: BTreeMap::new(),
     };
+    load_remote_column_cases(&mut ctx, select, remote_table_columns);
 
     let Some(remote_sql) = render_select(&ctx, query, select) else {
         return Ok(None);
@@ -514,18 +602,6 @@ fn resolve_sqlserver_tz(tz: &SessionTimeZone) -> Option<&'static str> {
     lookup_windows_timezone(&tz.display).or_else(|| lookup_windows_timezone(&tz.duckdb_zone))
 }
 
-fn format_session_tz_name(tz: &SessionTimeZone) -> &str {
-    if tz.is_utc {
-        return "UTC";
-    }
-    let disp = tz.display.trim();
-    if !disp.is_empty() {
-        return disp;
-    }
-    let duck = tz.duckdb_zone.trim();
-    if !duck.is_empty() { duck } else { "UTC" }
-}
-
 fn pg_timezone_literal(tz: &SessionTimeZone) -> &str {
     if tz.is_utc {
         "UTC"
@@ -534,6 +610,181 @@ fn pg_timezone_literal(tz: &SessionTimeZone) -> &str {
     } else {
         "UTC"
     }
+}
+
+fn oracle_timezone_literal(tz: &SessionTimeZone) -> Option<String> {
+    if tz.is_utc {
+        return Some("UTC".into());
+    }
+    if let Some(off) = fixed_hour_offset_string(tz) {
+        return Some(off);
+    }
+    let z = tz.duckdb_zone.trim();
+    if z.is_empty()
+        || z.starts_with('+')
+        || z.starts_with('-')
+        || z.to_ascii_uppercase().starts_with("ETC/GMT")
+    {
+        return None;
+    }
+    Some(z.to_string())
+}
+
+fn dameng_timezone_literal(tz: &SessionTimeZone) -> Option<String> {
+    if tz.is_utc {
+        return Some("UTC".into());
+    }
+    fixed_hour_offset_string(tz)
+}
+
+fn hana_iana_timezone_literal(tz: &SessionTimeZone) -> Option<String> {
+    if tz.is_utc {
+        return Some("UTC".into());
+    }
+    if fixed_hour_offset_string(tz).is_some() {
+        return None;
+    }
+    let z = tz.duckdb_zone.trim();
+    if z.is_empty()
+        || z.starts_with('+')
+        || z.starts_with('-')
+        || z.to_ascii_uppercase().starts_with("ETC/GMT")
+    {
+        return None;
+    }
+    Some(z.to_string())
+}
+
+fn register_fold_ident(map: &mut BTreeMap<String, String>, exact: &str) {
+    let key = exact.to_ascii_lowercase();
+    if let Some(prev) = map.get(&key) {
+        if prev != exact {
+            map.insert(key, String::new());
+        }
+        return;
+    }
+    map.insert(key, exact.to_string());
+}
+
+fn collect_select_relations<'a>(
+    factor: &'a TableFactor,
+    out: &mut Vec<(&'a ObjectName, Option<&'a str>)>,
+) {
+    match factor {
+        TableFactor::Table { name, alias, .. } => {
+            out.push((name, alias.as_ref().map(|a| a.name.value.as_str())));
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            collect_select_relations(&table_with_joins.relation, out);
+            for j in &table_with_joins.joins {
+                collect_select_relations(&j.relation, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn load_remote_column_cases(
+    ctx: &mut Ctx<'_>,
+    select: &Select,
+    remote_table_columns: &BTreeMap<String, Vec<String>>,
+) {
+    if remote_table_columns.is_empty()
+        || !matches!(
+            ctx.family,
+            DialectFamily::Oracle
+                | DialectFamily::Dameng
+                | DialectFamily::Db2
+                | DialectFamily::Hana
+        )
+    {
+        return;
+    }
+    let mut relations = Vec::new();
+    for twj in &select.from {
+        collect_select_relations(&twj.relation, &mut relations);
+        for j in &twj.joins {
+            collect_select_relations(&j.relation, &mut relations);
+        }
+    }
+    for (name, alias) in relations {
+        let Some(parts) = crate::pushdown::object_parts_pub(name) else {
+            continue;
+        };
+        if parts.len() != 3 {
+            continue;
+        }
+        let key = format!(
+            "{}.{}",
+            parts[1].to_ascii_lowercase(),
+            parts[2].to_ascii_lowercase()
+        );
+        let Some(cols) = remote_table_columns.get(&key) else {
+            continue;
+        };
+        let table = &parts[2];
+        let mut rel_keys = vec![table.to_ascii_lowercase()];
+        if let Some(a) = alias
+            && !a.trim().is_empty()
+        {
+            rel_keys.push(a.trim().to_ascii_lowercase());
+        } else {
+            register_fold_ident(&mut ctx.table_ref_case, table);
+        }
+        for rk in rel_keys {
+            let fold = ctx.col_case_by_relation.entry(rk.clone()).or_default();
+            let exact = ctx.col_exact_by_relation.entry(rk).or_default();
+            for col in cols {
+                exact.insert(col.clone());
+                register_fold_ident(fold, col);
+            }
+        }
+        for col in cols {
+            ctx.col_exact_any.insert(col.clone());
+            register_fold_ident(&mut ctx.col_case_unqualified, col);
+        }
+    }
+}
+
+fn resolve_col_ident(ctx: &Ctx<'_>, qualifier: &str, col: &str) -> String {
+    if ctx.col_case_unqualified.is_empty() {
+        return col.to_string();
+    }
+    if !qualifier.is_empty() {
+        let rel_key = qualifier.to_ascii_lowercase();
+        if let Some(exact) = ctx.col_exact_by_relation.get(&rel_key)
+            && exact.contains(col)
+        {
+            return col.to_string();
+        }
+        if let Some(fold) = ctx.col_case_by_relation.get(&rel_key)
+            && let Some(resolved) = fold.get(&col.to_ascii_lowercase())
+            && !resolved.is_empty()
+        {
+            return resolved.clone();
+        }
+        return col.to_string();
+    }
+    if ctx.col_exact_any.contains(col) {
+        return col.to_string();
+    }
+    if let Some(resolved) = ctx.col_case_unqualified.get(&col.to_ascii_lowercase())
+        && !resolved.is_empty()
+    {
+        return resolved.clone();
+    }
+    col.to_string()
+}
+
+fn resolve_table_ref_ident(ctx: &Ctx<'_>, qualifier: &str) -> String {
+    if let Some(mapped) = ctx.table_ref_case.get(&qualifier.to_ascii_lowercase())
+        && !mapped.is_empty()
+    {
+        return mapped.clone();
+    }
+    qualifier.to_string()
 }
 
 fn normalize_to_date_format(raw: &str) -> Option<&'static str> {
@@ -1060,6 +1311,7 @@ fn render_select(ctx: &Ctx<'_>, query: &Query, select: &Select) -> Option<String
                 | DialectFamily::StarRocks
                 | DialectFamily::SqlServer
                 | DialectFamily::Hana
+                | DialectFamily::Dameng
         ) {
             return None;
         }
@@ -1228,13 +1480,18 @@ fn render_table_factor(ctx: &Ctx<'_>, factor: &TableFactor) -> Option<String> {
 
 fn render_expr(ctx: &Ctx<'_>, expr: &Expr) -> Option<String> {
     match expr {
-        Expr::Identifier(i) => Some(ctx.family.quote_ident(&i.value)),
+        Expr::Identifier(i) => Some(
+            ctx.family
+                .quote_ident(&resolve_col_ident(ctx, "", &i.value)),
+        ),
         Expr::CompoundIdentifier(parts) => {
             if parts.len() == 2 {
+                let qual = resolve_table_ref_ident(ctx, &parts[0].value);
+                let col = resolve_col_ident(ctx, &parts[0].value, &parts[1].value);
                 Some(format!(
                     "{}.{}",
-                    ctx.family.quote_ident(&parts[0].value),
-                    ctx.family.quote_ident(&parts[1].value)
+                    ctx.family.quote_ident(&qual),
+                    ctx.family.quote_ident(&col)
                 ))
             } else {
                 None
@@ -1514,7 +1771,7 @@ fn render_function(ctx: &Ctx<'_>, f: &Function) -> Option<String> {
         if upper == "AVG" && matches!(ctx.family, DialectFamily::SqlServer | DialectFamily::Db2) {
             return None;
         }
-        if upper == "SUM" && ctx.family == DialectFamily::SqlServer {
+        if upper == "SUM" && matches!(ctx.family, DialectFamily::SqlServer | DialectFamily::Db2) {
             return None;
         }
         if let FunctionArguments::List(l) = &f.args {
@@ -1673,21 +1930,11 @@ fn render_to_timestamp(ctx: &Ctx<'_>, val: &Expr, fmt: &Expr) -> Option<String> 
             }
         }
         DialectFamily::Oracle => {
-            let tz_name = format_session_tz_name(ctx.session_tz);
-            if !ctx.session_tz.is_utc
-                && (tz_name.is_empty() || tz_name.to_ascii_uppercase().starts_with("ETC/GMT"))
-            {
-                return None;
-            }
-            let effective_tz = if ctx.session_tz.is_utc {
-                "UTC"
-            } else {
-                tz_name
-            };
+            let tz_lit = oracle_timezone_literal(ctx.session_tz)?;
             Some(format!(
                 "FROM_TZ(TO_TIMESTAMP({arg0}, {}), {}) AT TIME ZONE 'UTC'",
                 sql_single_quote(canon),
-                sql_single_quote(effective_tz)
+                sql_single_quote(&tz_lit)
             ))
         }
         DialectFamily::SqlServer => {
@@ -1713,14 +1960,11 @@ fn render_to_timestamp(ctx: &Ctx<'_>, val: &Expr, fmt: &Expr) -> Option<String> 
             }
         }
         DialectFamily::Dameng => {
-            if !ctx.session_tz.is_utc && fixed_offset_seconds(ctx.session_tz).is_none() {
-                return None;
-            }
-            let tz_name = format_session_tz_name(ctx.session_tz);
+            let tz_lit = dameng_timezone_literal(ctx.session_tz)?;
             Some(format!(
                 "FROM_TZ(TO_TIMESTAMP({arg0}, {}), {}) AT TIME ZONE 'UTC'",
                 sql_single_quote(canon),
-                sql_single_quote(tz_name)
+                sql_single_quote(&tz_lit)
             ))
         }
         DialectFamily::Db2 => {
@@ -1734,14 +1978,11 @@ fn render_to_timestamp(ctx: &Ctx<'_>, val: &Expr, fmt: &Expr) -> Option<String> 
         }
         DialectFamily::Hana => {
             let base = format!("TO_TIMESTAMP({arg0}, {})", sql_single_quote(canon));
-            if ctx.session_tz.is_utc {
+            let tz_lit = hana_iana_timezone_literal(ctx.session_tz)?;
+            if tz_lit == "UTC" {
                 Some(base)
             } else {
-                let tz_name = format_session_tz_name(ctx.session_tz);
-                if tz_name.starts_with('+') || tz_name.starts_with('-') {
-                    return None;
-                }
-                Some(format!("LOCALTOUTC({base}, {})", sql_single_quote(tz_name)))
+                Some(format!("LOCALTOUTC({base}, {})", sql_single_quote(&tz_lit)))
             }
         }
     }
@@ -1767,12 +2008,11 @@ fn render_timezone_conversion(ctx: &Ctx<'_>, tz_raw: &str, expr: &Expr) -> Optio
             ))
         }
         DialectFamily::Oracle => {
-            if tz_raw.trim().to_ascii_uppercase().starts_with("ETC/GMT") {
-                return None;
-            }
+            let parsed = parse_session_timezone(tz_raw).ok()?;
+            let tz_lit = oracle_timezone_literal(&parsed)?;
             Some(format!(
                 "CAST(({arg} AT TIME ZONE {}) AS TIMESTAMP)",
-                sql_single_quote(tz_raw)
+                sql_single_quote(&tz_lit)
             ))
         }
         DialectFamily::SqlServer => {
@@ -1784,12 +2024,10 @@ fn render_timezone_conversion(ctx: &Ctx<'_>, tz_raw: &str, expr: &Expr) -> Optio
         }
         DialectFamily::Dameng => {
             let parsed = parse_session_timezone(tz_raw).ok()?;
-            if !parsed.is_utc && fixed_offset_seconds(&parsed).is_none() {
-                return None;
-            }
+            let tz_lit = dameng_timezone_literal(&parsed)?;
             Some(format!(
                 "CAST(({arg} AT TIME ZONE {}) AS TIMESTAMP)",
-                sql_single_quote(tz_raw)
+                sql_single_quote(&tz_lit)
             ))
         }
         DialectFamily::Db2 => {
@@ -1798,11 +2036,9 @@ fn render_timezone_conversion(ctx: &Ctx<'_>, tz_raw: &str, expr: &Expr) -> Optio
             Some(format!("({arg} + {east} SECONDS)"))
         }
         DialectFamily::Hana => {
-            let trimmed = tz_raw.trim();
-            if trimmed.starts_with('+') || trimmed.starts_with('-') {
-                return None;
-            }
-            Some(format!("UTCTOLOCAL({arg}, {})", sql_single_quote(trimmed)))
+            let parsed = parse_session_timezone(tz_raw).ok()?;
+            let tz_lit = hana_iana_timezone_literal(&parsed)?;
+            Some(format!("UTCTOLOCAL({arg}, {})", sql_single_quote(&tz_lit)))
         }
         DialectFamily::Postgres => unreachable!(),
     }
@@ -2086,6 +2322,93 @@ mod tests {
                 Some(true)
             )
             .is_some()
+        );
+        // Pure to_date bypasses timezone checks on MySQL and SQL Server.
+        assert!(
+            rewrite_one(
+                "SELECT to_date(d_str, 'YYYY-MM-DD') AS d FROM my_src.erp.events",
+                &my,
+                "Asia/Shanghai",
+                Some(false)
+            )
+            .is_some()
+        );
+        assert!(
+            rewrite_one(
+                "SELECT to_date(d_str, 'YYYY-MM-DD') AS d FROM ss_src.dbo.events",
+                &ss,
+                "Etc/GMT+5",
+                None
+            )
+            .is_some()
+        );
+
+        // Dameng ORDER BY & DB2 SUM fall back; Dameng fixed offset normalizes to ±HH:00; HANA rejects fixed offsets; Oracle normalizes Etc/GMT+5 -> -05:00.
+        let dm = source(DataSourceKind::Dameng, "dm_src");
+        assert!(
+            rewrite_one(
+                "SELECT to_date(d_str, 'YYYY-MM-DD') AS d FROM dm_src.hr.events ORDER BY d",
+                &dm,
+                "UTC",
+                None
+            )
+            .is_none()
+        );
+        let dm_fixed = rewrite_one(
+            "SELECT to_timestamp(ts_str, 'YYYY-MM-DD HH24:MI:SS') AS ts FROM dm_src.hr.events",
+            &dm,
+            "Etc/GMT-8",
+            None,
+        )
+        .unwrap();
+        assert!(dm_fixed.contains("'+08:00'"), "{dm_fixed}");
+        assert!(
+            rewrite_one(
+                "SELECT SUM(v), to_date(d_str, 'YYYY-MM-DD') AS d FROM db2_src.app.events GROUP BY d_str",
+                &db2,
+                "UTC",
+                None
+            )
+            .is_none()
+        );
+        let hana = source(DataSourceKind::Hana, "hn_src");
+        assert!(
+            rewrite_one(
+                "SELECT to_timestamp(ts_str, 'YYYY-MM-DD HH24:MI:SS') AS ts FROM hn_src.app.events",
+                &hana,
+                "+08:00",
+                None
+            )
+            .is_none()
+        );
+        let ora_fixed = rewrite_one(
+            "SELECT to_timestamp(ts_str, 'YYYY-MM-DD HH24:MI:SS') AS ts FROM ora_src.hr.events",
+            &oracle,
+            "Etc/GMT+5",
+            None,
+        )
+        .unwrap();
+        assert!(ora_fixed.contains("'-05:00'"), "{ora_fixed}");
+
+        // Remote column casing preserves uppercase identifiers on Oracle/Dameng/DB2/HANA.
+        let mut stmts = Analyzer::parse(
+            "SELECT to_timestamp(ts_col, 'YYYY-MM-DD HH24:MI:SS') AS ts, to_date(d_col, 'YYYY-MM-DD') AS d FROM ora_src.hr.events",
+        )
+        .unwrap();
+        let Statement::Query(q) = stmts.remove(0) else {
+            panic!()
+        };
+        let mut cases = BTreeMap::new();
+        cases.insert(
+            "hr.events".to_string(),
+            vec!["TS_COL".to_string(), "D_COL".to_string()],
+        );
+        let cased = try_rewrite_with_cases(&q, &oracle, "UTC", None, &cases)
+            .unwrap()
+            .unwrap();
+        assert!(
+            cased.contains("\"TS_COL\"") && cased.contains("\"D_COL\""),
+            "{cased}"
         );
     }
 }

@@ -1,6 +1,6 @@
 // Virtual database workspace; remote values are always rendered as text nodes.
 export function createBrowser(ui) {
-  const { el, button, replace, table, get, request, toast, refreshSource, sources } = ui;
+  const { el, button, replace, table, get, request, toast, refreshSource, sources, canQuerySql = () => true } = ui;
   const workspaces = new Map();
   let current = null, root = null, epoch = 0, lastTab = 'objects', showSystem = false;
   const quote = name => `"${name.replaceAll('"', '""')}"`;
@@ -157,17 +157,20 @@ export function createBrowser(ui) {
       button('插入 SELECT', () => insertSql(w, `SELECT * FROM ${quote(object.schema)}.${quote(object.name)} LIMIT 100;`, true), 'small', false, !object));
   }
   function renderSql(w) {
+    const allowed = canQuerySql();
     const host = root.querySelector('#sql-area');
-    const editor = el('textarea', { class: 'sql-editor', spellcheck: 'false', 'aria-label': 'SQL 编辑器', placeholder: 'SELECT 1;' }); editor.value = w.sql;
+    const editor = el('textarea', { class: 'sql-editor', spellcheck: 'false', 'aria-label': 'SQL 编辑器', placeholder: 'SELECT 1;', disabled: !allowed || Boolean(w.busy) }); editor.value = w.sql;
     editor.addEventListener('input', () => { w.sql = editor.value; });
     editor.addEventListener('keydown', event => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); run(w, editor); } });
-    const examples = el('select', { 'aria-label': '示例 SQL', disabled: Boolean(w.busy) }, el('option', { value: '' }, '插入示例 SQL'), el('option', { value: 'context' }, '当前连接'), el('option', { value: 'values' }, 'NULL 与空字符串'), w.detail ? el('option', { value: 'object' }, '当前对象采样') : null);
+    const examples = el('select', { 'aria-label': '示例 SQL', disabled: !allowed || Boolean(w.busy) }, el('option', { value: '' }, '插入示例 SQL'), el('option', { value: 'context' }, '当前连接'), el('option', { value: 'values' }, 'NULL 与空字符串'), w.detail ? el('option', { value: 'object' }, '当前对象采样') : null);
     examples.addEventListener('change', () => {
       const queries = { context: 'SELECT current_database(), current_schema();', values: "SELECT NULL::TEXT AS null_value, ''::TEXT AS empty_value, 9223372036854775807::BIGINT AS exact_value;", object: w.detail ? `SELECT * FROM ${quote(w.detail.schema)}.${quote(w.detail.name)} LIMIT 100;` : '' };
       if (queries[examples.value]) { w.sql = queries[examples.value]; editor.value = w.sql; editor.focus(); } examples.value = '';
     });
-    replace(host, el('div', { id: 'sql-selection', class: 'sql-selection' }),
-      editor, el('div', { class: 'sql-toolbar' }, button('执行 SQL', () => run(w, editor), 'primary', false, Boolean(w.busy)),
+    replace(host,
+      !allowed ? note('当前账号缺少 SQL 查询权限（sql.query），仅可浏览对象元数据。') : null,
+      el('div', { id: 'sql-selection', class: 'sql-selection' }),
+      editor, el('div', { class: 'sql-toolbar' }, button('执行 SQL', () => run(w, editor), 'primary', false, !allowed || Boolean(w.busy)),
         button(w.job?.status === 'canceling' ? '正在取消…' : '停止', () => cancel(w), 'danger', false, !w.busy || w.job?.status === 'canceling'), examples,
         el('details', { class: 'sql-help' }, el('summary', {}, '使用说明'), el('p', {}, 'Ctrl / ⌘ + Enter 执行选中文本或整个编辑器。双击对象或列可插入名称。每个数据库独立保留草稿；切换数据库会停止当前查询。'),
           el('p', {}, `仅支持单条只读查询，最多 1000 行 / 2 MiB、60 秒；不支持写入、DDL、事务与 SET。执行账号：${w.db.config.owner}。`))), el('div', { id: 'sql-output', 'aria-live': 'polite' }));
@@ -175,6 +178,7 @@ export function createBrowser(ui) {
     renderResult(w); if (w.busy) poll(w);
   }
   async function run(w, editor) {
+    if (!canQuerySql()) return toast('当前账号缺少 SQL 查询权限（sql.query）。', true);
     if (w.busy) return;
     const sql = editor.value.slice(editor.selectionStart, editor.selectionEnd).trim() || editor.value.trim();
     if (!sql) return toast('请输入 SQL。', true);
@@ -294,6 +298,13 @@ export function createBrowser(ui) {
       else if (schema) renderObjectArea(w);
     },
     leave() { epoch++; clearTimeout(current?.timer); if (current?.busy && current.submission) cancel(current); current = null; root = null; },
+    reset() {
+      this.leave();
+      workspaces.clear();
+      current = null;
+      root = null;
+      epoch++;
+    },
     reload() { if (current) return reload(current); },
     refresh() {
       const ids = [...new Set(current.db.config.schemas.map(s => s.source))];

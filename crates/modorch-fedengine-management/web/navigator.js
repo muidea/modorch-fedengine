@@ -154,5 +154,6 @@ export function createNavigator({ el, button, replace, get, toast, host, open })
     search(value) { filter = value; render(); },
     system(value) { showSystem = value; for (const record of [...records.values()]) reset(record); },
     reload() { for (const record of [...records.values()]) reset(record); },
+    clear() { records.clear(); selection = null; render(); },
   };
 }

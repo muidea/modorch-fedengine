@@ -3,6 +3,34 @@ import { createBrowser } from './browser.js';
 import { createNavigator } from './navigator.js';
 const $ = (selector, root = document) => root.querySelector(selector);
 const apiBase = window.__MDH_API_BASE ?? new URL('../api/v1', window.location.href).pathname.replace(/\/$/, '');
+function isIntegratedMode() {
+  return window.__MDH_CAPS?.mode === 'integrated';
+}
+function activeNamespace() {
+  return typeof window.__MDH_ACTIVE_NAMESPACE === 'string' ? window.__MDH_ACTIVE_NAMESPACE.trim() : '';
+}
+function supportsManagedCredentials() {
+  return isIntegratedMode() && Boolean(activeNamespace());
+}
+function canWriteSources() {
+  return window.__MDH_AUTH_ME?.capabilities?.sourcesWrite === undefined
+    ? true
+    : Boolean(window.__MDH_AUTH_ME.capabilities.sourcesWrite);
+}
+function canQuerySql() {
+  return window.__MDH_AUTH_ME?.capabilities?.sqlQuery === undefined
+    ? true
+    : Boolean(window.__MDH_AUTH_ME.capabilities.sqlQuery);
+}
+function resolveApiPath(path) {
+  const clean = String(path).replace(/^\/+/u, '');
+  const ns = activeNamespace();
+  if (isIntegratedMode() && ns && !clean.startsWith('namespaces/') && !clean.startsWith('plugins')) {
+    return `namespaces/${encodeURIComponent(ns)}/${clean}`;
+  }
+  return clean;
+}
+let loadedNamespace = activeNamespace();
 const terminal = new Set(['Succeeded', 'Failed', 'Interrupted']);
 const labels = {
   Registered: '已登记', Activating: '激活中', Active: '运行中', Draining: '排空中',
@@ -80,7 +108,7 @@ function button(text, callback, cls = '', writing = false, disabled = false) {
   return el('button', {
     type: 'button', class: cls, onclick: guard(callback),
     'data-write': writing ? 'true' : null,
-    disabled: disabled || (writing && (state.writing || Boolean(state.pending))),
+    disabled: disabled || (writing && (!canWriteSources() || state.writing || Boolean(state.pending))),
   }, text);
 }
 function badge(status) {
@@ -109,8 +137,8 @@ async function request(path, options = {}) {
   const mergedHeaders = extraHeaders ? { ...extraHeaders, ...(options.headers ?? {}) } : options.headers;
   let response;
   try {
-    response = await fetch(`${apiBase}/${path}`, {
-      cache: 'no-store', mode: 'same-origin', credentials: 'same-origin',
+    response = await fetch(`${apiBase}/${resolveApiPath(path)}`, {
+      cache: 'no-store', mode: 'same-origin', credentials: 'omit',
       signal: AbortSignal.timeout(15000), ...options,
       ...(mergedHeaders ? { headers: mergedHeaders } : {}),
     });
@@ -137,8 +165,9 @@ function rememberOperation(id) {
   saveSession('fedengine.operations', state.operationIds);
 }
 function syncWriteButtons() {
+  const locked = !canWriteSources();
   document.querySelectorAll('[data-write="true"]').forEach(node => {
-    node.disabled = state.writing || Boolean(state.pending) || node.dataset.unavailable === 'true';
+    node.disabled = locked || state.writing || Boolean(state.pending) || node.dataset.unavailable === 'true';
   });
 }
 function renderPending() {
@@ -150,6 +179,7 @@ function renderPending() {
     el('div', { class: 'actions' }, button('使用原幂等键重试', () => sendWrite(state.pending), 'small', false, state.writing)));
 }
 async function write(method, path, body, label, keepOpen = false) {
+  if (!canWriteSources()) throw new Error('当前账号缺少数据源写入权限（sources.write）。');
   if (state.writing || state.pending) throw new Error('请先确认上一项请求的结果。');
   const bytes = crypto.getRandomValues(new Uint32Array(4));
   const key = `web-${Array.from(bytes, value => value.toString(16)).join('-')}`;
@@ -185,8 +215,32 @@ async function sendWrite(pending) {
   }
 }
 
+function resetForNamespaceChange(nextNs) {
+  loadedNamespace = nextNs;
+  state.sources = [];
+  state.databases = [];
+  state.operations.clear();
+  state.operationIds = [];
+  state.selected = null;
+  state.sourceSignature = '';
+  state.databaseSignature = '';
+  state.pending = null;
+  state.initialized = false;
+  catalogEpoch++;
+  operationEpoch++;
+  for (const list of Object.values(lists)) list.page = 1;
+  if ($('#dialog').open) $('#dialog').close();
+  browser.reset();
+  navigator.clear();
+  if (state.page === 'browser') state.page = 'databases';
+  renderPending();
+}
+
 async function reload() {
   if (state.loading) return;
+  if (isIntegratedMode() && activeNamespace() !== loadedNamespace) {
+    resetForNamespaceChange(activeNamespace());
+  }
   state.loading = true;
   try {
     const [sources, databases] = await Promise.all([get('sources'), get('virtual-databases')]);
@@ -247,7 +301,7 @@ function renderStats() {
     el('strong', { class: 'stat-value' }, value), description ? el('small', {}, description) : null)));
 }
 const browser = createBrowser({ el, button, replace, table, get, request, toast, sources: () => state.sources,
-  refreshSource: browserRefresh });
+  refreshSource: browserRefresh, canQuerySql });
 const navigator = createNavigator({ el, button, replace, get, toast, host: $('#database-tree'),
   open: selection => {
     const tab = selection.action ? 'sql' : browser.mode();
@@ -331,10 +385,14 @@ function sourceName(source) {
 }
 function renderSources() {
   const search = listSearch('sources', '搜索数据源', renderSourceRows);
-  replace($('#content'), el('section', { class: 'panel' },
-    el('div', { class: 'panel-heading' }, el('div', {}, el('h3', {}, '数据源列表'), el('p', {}, '先登记并核对连接，再选择 Schema、激活数据源。')),
-      el('div', { class: 'toolbar' }, search)), el('div', { id: 'source-rows' })),
-    el('p', { class: 'small-note' }, '凭据以引用保存；纳管范围和凭据引用变更需显式应用。源登记不会自动授予账号 SELECT 权限。'));
+  replace($('#content'),
+    !canWriteSources() ? el('div', { class: 'notice' }, '当前账号为只读权限（缺少 sources.write），写操作已锁定。') : null,
+    el('section', { class: 'panel' },
+      el('div', { class: 'panel-heading' }, el('div', {}, el('h3', {}, '数据源列表'), el('p', {}, '先登记并核对连接，再选择 Schema、激活数据源。')),
+        el('div', { class: 'toolbar' }, search)), el('div', { id: 'source-rows' })),
+    el('p', { class: 'small-note' }, supportsManagedCredentials()
+      ? '支持托管凭据（服务端 0600 落盘且不回显口令）或高级凭据引用；纳管范围和凭据变更需显式应用。源登记不会自动授予账号 SELECT 权限。'
+      : '凭据以引用保存；纳管范围和凭据引用变更需显式应用。源登记不会自动授予账号 SELECT 权限。'));
   renderSourceRows();
 }
 function renderSourceRows() {
@@ -369,8 +427,13 @@ function renderSourceOverview() {
     const node = button(text, callback, cls, true, busy || unavailable);
     node.dataset.unavailable = String(busy || unavailable); return node;
   };
+  const summary = source.connection_summary;
+  const managedSummaryText = summary?.auth_mode === 'managed_secret'
+    ? `${summary.username ?? '—'}@${summary.host ?? '—'}:${summary.port ?? '—'}/${summary.database ?? '—'}${summary.ssl_mode ? ` · SSL ${summary.ssl_mode}` : ''}`
+    : null;
   const details = [
     ['源 ID', source.id], ['数据库名', source.desired.definition.organization?.virtual_database ?? source.catalog_alias], ['连接登记', source.desired.definition.organization?.connection_id ?? source.id], ['源数据库', source.desired.definition.organization?.database ?? '连接串指定'], ['类型', source.kind],
+    ...(managedSummaryText ? [['托管凭据', managedSummaryText]] : []),
     ['凭据引用', definition.secret_ref], ['默认 Schema', definition.default_schema || '未设置'],
     ['生效 / 期望版本', `${source.applied_revision ?? '—'} / ${source.desired_revision}`],
     ['纳管 Schema', source.desired.bindings.map(binding => `${binding.remote_schema}${binding.enabled ? '' : '（停用）'}`).join(', ') || '未选择'],
@@ -381,6 +444,7 @@ function renderSourceOverview() {
   replace(node, el('section', { class: 'panel' },
     el('div', { class: 'panel-heading' }, sourceName(source), badge(source.status)),
     el('div', { class: 'panel-body' },
+      !canWriteSources() ? el('div', { class: 'notice' }, '当前账号为只读权限（缺少 sources.write），写操作已锁定。') : null,
       source.last_error ? el('div', { class: 'notice error' }, source.last_error) : null,
       source.current_operation ? el('div', { class: 'notice warning' },
         `${current ? labels[current.status] ?? current.status : '操作进行中'} · ${current?.phase ?? source.current_operation}`,
@@ -394,7 +458,7 @@ function renderSourceOverview() {
         actionButton('发现 Schema', () => sourceAction(source, 'discover')),
         definition.organization ? actionButton('发现数据库', () => registration(source)) : null,
         actionButton('纳管范围', () => schemaForm(source)),
-        actionButton('凭据引用', () => credentialForm(source)),
+        actionButton(supportsManagedCredentials() ? '连接与凭据' : '凭据引用', () => credentialForm(source)),
         actionButton('激活 / 应用', () => sourceAction(source, 'apply'), 'primary'),
         actionButton('刷新元数据', () => sourceAction(source, 'refresh'), '', !['Active', 'MetadataStale'].includes(source.status)),
         actionButton('停用', () => confirmSource(source, 'disable'), '', source.status === 'Disabled'),
@@ -457,6 +521,7 @@ function openDialog(title, body, submit = null, submitLabel = '提交') {
   $('#submit-dialog').dataset.write = 'true';
   dialogSubmit = submit; syncWriteButtons();
   if (!$('#dialog').open) $('#dialog').showModal();
+  $('#dialog-body').scrollTop = 0;
 }
 function showJson(title, data) { openDialog(title, el('pre', { class: 'object-detail' }, JSON.stringify(data, null, 2))); }
 function field(label, name, value = '', options = {}) {
@@ -479,7 +544,10 @@ function secretRef() {
   }
   return reference;
 }
-const registration = createRegistration({ el, button, field, check, table, openDialog, request, get, write, reload, lines, toast, sources: () => state.sources });
+const registration = createRegistration({
+  el, button, field, check, table, openDialog, request, get, write, reload, lines, toast,
+  sources: () => state.sources, supportsManagedCredentials, activeNamespace, canWriteSources,
+});
 function registerForm() { registration(); }
 
 function schemaForm(source) {
@@ -510,9 +578,75 @@ function schemaForm(source) {
   }, '保存期望配置');
 }
 function credentialForm(source) {
-  openDialog('更新凭据引用', el('div', {}, el('div', { class: 'notice' }, '页面不接收明文密码。请先更新服务端凭据，再保存引用并执行应用；同一引用也可用于显式轮换。'),
-    field('凭据引用', 'secret_ref', source.desired.definition.secret_ref, { required: true })),
-  () => write('PATCH', sourcePath(source.id), { target: sourceTarget(source), secret_ref: secretRef() }, '更新凭据引用'), '保存期望配置');
+  if (!supportsManagedCredentials()) {
+    openDialog('更新凭据引用', el('div', {}, el('div', { class: 'notice' }, '页面不接收明文密码。请先更新服务端凭据，再保存引用并执行应用；同一引用也可用于显式轮换。'),
+      field('凭据引用', 'secret_ref', source.desired.definition.secret_ref, { required: true })),
+    () => write('PATCH', sourcePath(source.id), { target: sourceTarget(source), secret_ref: secretRef() }, '更新凭据引用'), '保存期望配置');
+    return;
+  }
+  const summary = source.connection_summary;
+  const org = source.desired.definition.organization;
+  const alreadyManaged = summary?.auth_mode === 'managed_secret';
+  const initialMode = summary?.auth_mode === 'secret_ref' ? 'secret_ref' : 'managed_secret';
+  const modeSelect = el('select', { name: 'auth_mode' },
+    el('option', { value: 'managed_secret' }, '托管凭据（服务端 0600 落盘）'),
+    el('option', { value: 'secret_ref' }, '高级：服务端凭据引用 (secret_ref)'));
+  modeSelect.value = initialMode;
+  const managedGroup = el('div', { class: 'form-grid', 'data-cred-mode': 'managed_secret' },
+    field('主机地址', 'host', summary?.host ?? org?.instance?.host ?? '', { required: true, placeholder: '192.168.10.50' }),
+    field('端口', 'port', summary?.port ?? org?.instance?.port ?? dialectMeta(source.kind).port, { required: true, type: 'number', min: 1, max: 65535 }),
+    field('数据库名', 'database', summary?.database ?? org?.database ?? '', { required: true }),
+    field('用户名', 'username', summary?.username ?? '', { required: true }),
+    field('口令', 'password', '', {
+      type: 'password',
+      autocomplete: 'new-password',
+      required: !alreadyManaged,
+      placeholder: alreadyManaged ? '留空保持现有托管口令' : '输入数据库口令',
+    }),
+    field('SSL 模式（可选）', 'ssl_mode', summary?.ssl_mode ?? '', { placeholder: 'prefer / require / disable' }));
+  const refGroup = el('div', { 'data-cred-mode': 'secret_ref' },
+    field('凭据引用', 'secret_ref', source.desired.definition.secret_ref, { required: true, placeholder: 'file:<ns>/source.secret 或环境变量名' }));
+  const syncMode = () => {
+    const managed = modeSelect.value === 'managed_secret';
+    managedGroup.hidden = !managed;
+    refGroup.hidden = managed;
+    managedGroup.querySelectorAll('input,select,textarea').forEach(node => { node.disabled = !managed; });
+    refGroup.querySelectorAll('input,select,textarea').forEach(node => { node.disabled = managed; });
+  };
+  modeSelect.addEventListener('change', syncMode);
+  syncMode();
+  const body = el('div', {},
+    el('div', { class: 'notice' }, '托管凭据由服务端以 0600 权限原子落盘且不回显口令；保存后需执行“激活 / 应用”生效。'),
+    el('label', { class: 'field' }, '凭据方式', modeSelect),
+    el('div', { class: 'form-section' }, managedGroup, refGroup));
+  openDialog('更新连接与凭据', body, () => {
+    if (modeSelect.value === 'secret_ref') {
+      return write('PATCH', sourcePath(source.id), { target: sourceTarget(source), secret_ref: secretRef() }, '更新凭据引用');
+    }
+    const host = formValue('host');
+    const port = Number(formValue('port'));
+    const database = formValue('database');
+    const username = formValue('username');
+    const password = $('#editor').elements.namedItem('password').value;
+    const sslMode = formValue('ssl_mode');
+    if (!host || !database || !username || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('请填写有效的主机、端口、数据库名与用户名。');
+    }
+    if (!alreadyManaged && !password) {
+      throw new Error('切换到托管凭据时必须填写数据库口令。');
+    }
+    const connection = {
+      kind: source.kind,
+      organized: Boolean(org),
+      host,
+      port,
+      database,
+      username,
+      ...(password ? { password } : {}),
+      ...(sslMode ? { ssl_mode: sslMode } : {}),
+    };
+    return write('PATCH', sourcePath(source.id), { target: sourceTarget(source), connection }, '更新托管凭据');
+  }, '保存期望配置');
 }
 function confirmSource(source, action) {
   const deleting = action === 'delete';
@@ -525,8 +659,10 @@ function confirmSource(source, action) {
 }
 
 function renderDatabases() {
-  replace($('#content'), el('section', { class: 'panel' }, el('div', { class: 'panel-heading' },
-    el('h3', {}, '数据库列表'), listSearch('databases', '搜索数据库', renderDatabaseRows))), el('div', { id: 'database-rows' }));
+  replace($('#content'),
+    !canWriteSources() ? el('div', { class: 'notice' }, '当前账号为只读权限（缺少 sources.write），写操作已锁定。') : null,
+    el('section', { class: 'panel' }, el('div', { class: 'panel-heading' },
+      el('h3', {}, '数据库列表'), listSearch('databases', '搜索数据库', renderDatabaseRows))), el('div', { id: 'database-rows' }));
   renderDatabaseRows();
 }
 function renderDatabaseRows() {
@@ -636,7 +772,7 @@ document.querySelectorAll('[data-page]').forEach(node => node.addEventListener('
 $('#close-dialog').addEventListener('click', () => $('#dialog').close());
 $('#cancel-dialog').addEventListener('click', () => $('#dialog').close());
 $('#editor').addEventListener('submit', async event => {
-  event.preventDefault(); if (!dialogSubmit || state.writing || state.pending) return;
+  event.preventDefault(); if (!dialogSubmit || !canWriteSources() || state.writing || state.pending) return;
   $('#dialog-error').hidden = true;
   try { await dialogSubmit(); } catch (error) {
     $('#dialog-error').textContent = error.message; $('#dialog-error').hidden = false;

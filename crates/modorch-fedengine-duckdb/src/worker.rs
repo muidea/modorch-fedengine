@@ -125,7 +125,7 @@ pub(super) struct Metadata {
 }
 pub(super) struct WorkerRuntime<'a> {
     pub(super) metrics: &'a EngineMetrics,
-    pub(super) pg_adapter_loaded: bool,
+    pub(super) pg_adapter_caps: modorch_fedengine_pg_compat::PgAdapterFunctions,
     pub(super) fetch_metrics_cache: &'a FetchMetricsCache,
 }
 pub(super) fn run(
@@ -137,7 +137,8 @@ pub(super) fn run(
     env: WorkerRuntime<'_>,
 ) -> Result<()> {
     let metrics = env.metrics;
-    let pg_adapter_loaded = env.pg_adapter_loaded;
+    let pg_adapter_caps = env.pg_adapter_caps;
+    let pg_adapter_loaded = pg_adapter_caps.core;
     let fetch_metrics_cache = env.fetch_metrics_cache;
     if r.cancel.is_cancelled() {
         return Err(EngineError::new(
@@ -235,8 +236,10 @@ pub(super) fn run(
     } else {
         r.sql.clone()
     };
-    let sql =
-        modorch_fedengine_pg_compat::execution_sql_with_pg_adapter(&typed_sql, pg_adapter_loaded)?;
+    let sql = modorch_fedengine_pg_compat::execution_sql_with_pg_adapter_caps(
+        &typed_sql,
+        pg_adapter_caps,
+    )?;
     let mut stmt = conn.prepare(&sql).map_err(engine_error)?;
     if r.cancel.is_cancelled() {
         return Err(EngineError::new(

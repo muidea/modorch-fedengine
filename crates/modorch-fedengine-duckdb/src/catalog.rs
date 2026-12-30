@@ -169,6 +169,50 @@ fn sqlserver_has_sys_objects(conn: &Connection, source: &DataSourceDefinition) -
         .map_err(engine_error)?;
     Ok(modern == 1)
 }
+fn pg_temp_relation_filter(conn: &Connection, source: &DataSourceDefinition) -> &'static str {
+    let sql = remote_sql(
+        source,
+        "SELECT a.attname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'pg_catalog' AND c.relname = 'pg_class' AND NOT a.attisdropped AND a.attname IN ('relpersistence', 'relistemp')",
+    );
+    let mut has_relpersistence = false;
+    let mut has_relistemp = false;
+    if let Ok(mut stmt) = conn.prepare(&sql)
+        && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(name) = metadata_text(row, 0) {
+                if name == "relpersistence" {
+                    has_relpersistence = true;
+                } else if name == "relistemp" {
+                    has_relistemp = true;
+                }
+            }
+        }
+    }
+    if has_relpersistence {
+        "c.relpersistence <> 't'"
+    } else if has_relistemp {
+        "NOT c.relistemp"
+    } else {
+        "n.nspname NOT LIKE 'pg_temp%'"
+    }
+}
+
+fn odbc_schema_probe_sql(kind: DataSourceKind) -> Option<&'static str> {
+    match kind {
+        DataSourceKind::Dameng => {
+            Some("SELECT NAME AS schema_name FROM SYS.SYSOBJECTS WHERE TYPE$ = 'SCH' ORDER BY NAME")
+        }
+        DataSourceKind::Db2 => {
+            Some("SELECT SCHEMANAME AS schema_name FROM SYSCAT.SCHEMATA ORDER BY SCHEMANAME")
+        }
+        DataSourceKind::Hana => {
+            Some("SELECT SCHEMA_NAME AS schema_name FROM SYS.SCHEMAS ORDER BY SCHEMA_NAME")
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn discover(conn: &Connection, source: &DataSourceDefinition) -> Result<Vec<String>> {
     let sql = if source.kind.is_postgres_family() {
         remote_sql(
@@ -186,9 +230,11 @@ pub(super) fn discover(conn: &Connection, source: &DataSourceDefinition) -> Resu
         let query = if sqlserver_has_sys_objects(conn, source)? {
             "SELECT name AS schema_name FROM sys.schemas ORDER BY name"
         } else {
-            "SELECT DISTINCT TABLE_SCHEMA AS schema_name FROM INFORMATION_SCHEMA.TABLES ORDER BY TABLE_SCHEMA"
+            "SELECT SCHEMA_NAME AS schema_name FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY SCHEMA_NAME"
         };
         remote_sql(source, query)
+    } else if let Some(probe) = odbc_schema_probe_sql(source.kind) {
+        remote_sql(source, probe)
     } else {
         format!(
             "SELECT DISTINCT table_schema FROM odbc_catalog_metadata({}) ORDER BY table_schema",
@@ -416,10 +462,17 @@ fn read_core(
     } else {
         true
     };
+    let temp_filter = if source.kind.is_postgres_family() {
+        pg_temp_relation_filter(conn, source)
+    } else {
+        "c.relpersistence <> 't'"
+    };
     let query = if source.kind.is_postgres_family() {
         scoped_query(
             source,
-            "SELECT n.nspname AS table_schema,c.relname AS table_name,CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'BASE TABLE' END AS table_type,c.oid::text AS source_id FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_table_privilege(current_user,c.oid,'SELECT') ORDER BY n.nspname,c.relname",
+            &format!(
+                "SELECT n.nspname AS table_schema,c.relname AS table_name,CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'BASE TABLE' END AS table_type,c.oid::text AS source_id FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND {temp_filter} AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_table_privilege(current_user,c.oid,'SELECT') ORDER BY n.nspname,c.relname"
+            ),
         )
     } else if source.kind == DataSourceKind::Oracle {
         format!(
@@ -469,7 +522,9 @@ fn read_core(
     let query = if source.kind.is_postgres_family() {
         scoped_query(
             source,
-            "SELECT n.nspname AS table_schema,c.relname AS table_name,a.attname AS column_name,a.attnum AS ordinal_position,pg_catalog.format_type(a.atttypid,a.atttypmod) AS data_type,CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid WHERE a.attnum>0 AND NOT a.attisdropped AND c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_table_privilege(current_user,c.oid,'SELECT') ORDER BY n.nspname,c.relname,a.attnum",
+            &format!(
+                "SELECT n.nspname AS table_schema,c.relname AS table_name,a.attname AS column_name,a.attnum AS ordinal_position,pg_catalog.format_type(a.atttypid,a.atttypmod) AS data_type,CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid WHERE a.attnum>0 AND NOT a.attisdropped AND c.relkind IN ('r','v','m','f','p') AND {temp_filter} AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_table_privilege(current_user,c.oid,'SELECT') ORDER BY n.nspname,c.relname,a.attnum"
+            ),
         )
     } else if source.kind == DataSourceKind::Oracle {
         format!(

@@ -513,6 +513,30 @@ fn rewrite_target_list_srf(expr: &mut Expr) -> bool {
     changed
 }
 
+/// Per-function capability flags probed from the loaded `pg_adapter` DuckDB extension.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PgAdapterFunctions {
+    pub core: bool,
+    pub pg_mul: bool,
+    pub pg_to_date: bool,
+    pub pg_to_timestamp: bool,
+}
+
+impl PgAdapterFunctions {
+    pub fn from_loaded(loaded: bool) -> Self {
+        if loaded {
+            Self {
+                core: true,
+                pg_mul: false,
+                pg_to_date: true,
+                pg_to_timestamp: true,
+            }
+        } else {
+            Self::default()
+        }
+    }
+}
+
 /// Rewrite division nodes and PG compatibility expressions without touching literals or comments.
 /// The private functions are injected after authorization; clients cannot invoke them directly.
 pub fn execution_sql(sql: &str) -> Result<String> {
@@ -521,6 +545,11 @@ pub fn execution_sql(sql: &str) -> Result<String> {
 
 /// Execution-side PG arithmetic and read compatibility rewrites, aware of whether `pg_adapter` is loaded.
 pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Result<String> {
+    execution_sql_with_pg_adapter_caps(sql, PgAdapterFunctions::from_loaded(pg_adapter_loaded))
+}
+
+/// Execution-side PG arithmetic and read compatibility rewrites driven by probed `pg_adapter` exports.
+pub fn execution_sql_with_pg_adapter_caps(sql: &str, caps: PgAdapterFunctions) -> Result<String> {
     let mut statements = Parser::parse_sql(&DuckDbDialect {}, sql)
         .map_err(|_| EngineError::new("42601", "execution SQL syntax is unsupported"))?;
     if statements.len() != 1 {
@@ -529,25 +558,27 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
         ));
     }
     struct Arithmetic {
-        pg_adapter_loaded: bool,
+        caps: PgAdapterFunctions,
     }
     impl Arithmetic {
-        fn has_rewritten_descendant(expr: &Expr, pg_adapter_loaded: bool) -> bool {
+        fn has_rewritten_descendant(expr: &Expr, caps: PgAdapterFunctions) -> bool {
             visit_expressions(expr, |e| {
                 let matches = match e {
-                    Expr::BinaryOp {
-                        op:
+                    Expr::BinaryOp { op, .. } => {
+                        matches!(
+                            op,
                             BinaryOperator::Divide
-                            | BinaryOperator::PGRegexMatch
-                            | BinaryOperator::PGRegexIMatch
-                            | BinaryOperator::PGRegexNotMatch
-                            | BinaryOperator::PGRegexNotIMatch,
-                        ..
-                    } => true,
+                                | BinaryOperator::PGRegexMatch
+                                | BinaryOperator::PGRegexIMatch
+                                | BinaryOperator::PGRegexNotMatch
+                                | BinaryOperator::PGRegexNotIMatch
+                        ) || (caps.pg_mul && *op == BinaryOperator::Multiply)
+                    }
                     Expr::Substring { .. } => true,
                     Expr::Function(f) => {
+                        let lname = unqualified_lower(&f.name);
                         matches!(
-                            unqualified_lower(&f.name).as_deref(),
+                            lname.as_deref(),
                             Some(
                                 "decode"
                                     | "json_build_object"
@@ -558,23 +589,23 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                                     | "substr"
                                     | "unnest"
                             )
-                        ) || (pg_adapter_loaded
-                            && matches!(
-                                unqualified_lower(&f.name).as_deref(),
-                                Some(
-                                    "round"
-                                        | "to_date"
-                                        | "to_timestamp"
-                                        | "sum"
-                                        | "avg"
-                                        | "stddev"
-                                        | "stddev_samp"
-                                        | "stddev_pop"
-                                        | "variance"
-                                        | "var_samp"
-                                        | "var_pop"
-                                )
-                            ))
+                        ) || (caps.pg_to_date && lname.as_deref() == Some("to_date"))
+                            || (caps.pg_to_timestamp && lname.as_deref() == Some("to_timestamp"))
+                            || (caps.core
+                                && matches!(
+                                    lname.as_deref(),
+                                    Some(
+                                        "round"
+                                            | "sum"
+                                            | "avg"
+                                            | "stddev"
+                                            | "stddev_samp"
+                                            | "stddev_pop"
+                                            | "variance"
+                                            | "var_samp"
+                                            | "var_pop"
+                                    )
+                                ))
                     }
                     _ => false,
                 };
@@ -589,7 +620,7 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
 
         fn projection_alias_for_expr(
             expr: &Expr,
-            pg_adapter_loaded: bool,
+            caps: PgAdapterFunctions,
             srf_changed: bool,
         ) -> Option<String> {
             match expr {
@@ -601,14 +632,14 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                         "btrim" => Some("btrim".into()),
                         "to_char" => Some("to_char".into()),
                         "to_date"
-                            if pg_adapter_loaded
+                            if caps.pg_to_date
                                 && !has_aggregate_clauses(f)
                                 && positional_args_len(f) == Some(2) =>
                         {
                             Some("to_date".into())
                         }
                         "to_timestamp"
-                            if pg_adapter_loaded
+                            if caps.pg_to_timestamp
                                 && !has_aggregate_clauses(f)
                                 && positional_args_len(f) == Some(2) =>
                         {
@@ -620,42 +651,36 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                             Some("pg_typeof".into())
                         }
                         "round"
-                            if pg_adapter_loaded
+                            if caps.core
                                 && single_expr_arg(f).is_some()
                                 && !has_aggregate_clauses(f) =>
                         {
                             Some("round".into())
                         }
-                        "sum" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
-                            Some("sum".into())
-                        }
-                        "avg" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
-                            Some("avg".into())
-                        }
-                        "stddev" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                        "sum" if caps.core && single_expr_arg(f).is_some() => Some("sum".into()),
+                        "avg" if caps.core && single_expr_arg(f).is_some() => Some("avg".into()),
+                        "stddev" if caps.core && single_expr_arg(f).is_some() => {
                             Some("stddev".into())
                         }
-                        "stddev_samp" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                        "stddev_samp" if caps.core && single_expr_arg(f).is_some() => {
                             Some("stddev_samp".into())
                         }
-                        "stddev_pop" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                        "stddev_pop" if caps.core && single_expr_arg(f).is_some() => {
                             Some("stddev_pop".into())
                         }
-                        "variance" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                        "variance" if caps.core && single_expr_arg(f).is_some() => {
                             Some("variance".into())
                         }
-                        "var_samp" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                        "var_samp" if caps.core && single_expr_arg(f).is_some() => {
                             Some("var_samp".into())
                         }
-                        "var_pop" if pg_adapter_loaded && single_expr_arg(f).is_some() => {
+                        "var_pop" if caps.core && single_expr_arg(f).is_some() => {
                             Some("var_pop".into())
                         }
                         "substring" => Some("substring".into()),
                         "substr" => Some("substr".into()),
                         "unnest" if srf_changed => Some("generate_series".into()),
-                        _ if srf_changed
-                            || Self::has_rewritten_descendant(expr, pg_adapter_loaded) =>
-                        {
+                        _ if srf_changed || Self::has_rewritten_descendant(expr, caps) => {
                             Some(lname)
                         }
                         _ => None,
@@ -668,9 +693,8 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                 | Expr::UnaryOp { .. }
                 | Expr::Case { .. }
                 | Expr::Nested(_)
-                | Expr::Cast { .. } => (srf_changed
-                    || Self::has_rewritten_descendant(expr, pg_adapter_loaded))
-                .then(|| "?column?".into()),
+                | Expr::Cast { .. } => (srf_changed || Self::has_rewritten_descendant(expr, caps))
+                    .then(|| "?column?".into()),
                 _ => None,
             }
         }
@@ -691,11 +715,8 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                 match item {
                     SelectItem::UnnamedExpr(expr) => {
                         let srf_changed = rewrite_target_list_srf(expr);
-                        let alias_name = Self::projection_alias_for_expr(
-                            expr,
-                            self.pg_adapter_loaded,
-                            srf_changed,
-                        );
+                        let alias_name =
+                            Self::projection_alias_for_expr(expr, self.caps, srf_changed);
                         if let Some(name) = alias_name {
                             *item = SelectItem::ExprWithAlias {
                                 expr: expr.clone(),
@@ -772,7 +793,8 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                         f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new("trim"))]);
                     }
                     "to_date" | "to_timestamp"
-                        if self.pg_adapter_loaded
+                        if ((name == "to_date" && self.caps.pg_to_date)
+                            || (name == "to_timestamp" && self.caps.pg_to_timestamp))
                             && !has_aggregate_clauses(f)
                             && positional_args_len(f) == Some(2) =>
                     {
@@ -872,7 +894,7 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                         }
                     }
                     "round"
-                        if self.pg_adapter_loaded
+                        if self.caps.core
                             && single_expr_arg(f).is_some()
                             && !has_aggregate_clauses(f) =>
                     {
@@ -880,7 +902,7 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                             ObjectName(vec![ObjectNamePart::Identifier(Ident::new("pg_round"))]);
                     }
                     "pg_typeof" if single_expr_arg(f).is_some() && !has_aggregate_clauses(f) => {
-                        if self.pg_adapter_loaded {
+                        if self.caps.core {
                             f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(
                                 "pg_compat_typeof",
                             ))]);
@@ -898,7 +920,7 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                     }
                     "sum" | "avg" | "stddev" | "stddev_samp" | "stddev_pop" | "variance"
                     | "var_samp" | "var_pop"
-                        if self.pg_adapter_loaded && single_expr_arg(f).is_some() =>
+                        if self.caps.core && single_expr_arg(f).is_some() =>
                     {
                         let target = match name.as_str() {
                             "sum" => "pg_sum",
@@ -916,11 +938,30 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
             }
             if let Expr::BinaryOp { left, op, right } = expr {
                 match op {
+                    BinaryOperator::Multiply if self.caps.pg_mul => {
+                        let Ok(mut template) = parse_single_expr("pg_mul(0, 0)") else {
+                            return ControlFlow::Break(EngineError::new(
+                                "XX000",
+                                "invalid multiply rewrite template",
+                            ));
+                        };
+                        let Expr::Function(ref mut f) = template else {
+                            unreachable!()
+                        };
+                        let FunctionArguments::List(args) = &mut f.args else {
+                            unreachable!()
+                        };
+                        args.args = vec![
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(*left.clone())),
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(*right.clone())),
+                        ];
+                        *expr = template;
+                    }
                     BinaryOperator::Divide => {
                         // DuckDB's positional macro overload binding rejects explicit casts
                         // after remote catalogs are attached. Keep named args for __fed_pg_divide,
                         // and positional args for C++ pg_div when pg_adapter is loaded.
-                        let Ok(mut template) = parse_single_expr(if self.pg_adapter_loaded {
+                        let Ok(mut template) = parse_single_expr(if self.caps.core {
                             "pg_div(0, 0)"
                         } else {
                             "__fed_pg_divide(0, 0)"
@@ -936,7 +977,7 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
                         let FunctionArguments::List(args) = &mut f.args else {
                             unreachable!()
                         };
-                        args.args = if self.pg_adapter_loaded {
+                        args.args = if self.caps.core {
                             vec![
                                 FunctionArg::Unnamed(FunctionArgExpr::Expr(*left.clone())),
                                 FunctionArg::Unnamed(FunctionArgExpr::Expr(*right.clone())),
@@ -988,7 +1029,7 @@ pub fn execution_sql_with_pg_adapter(sql: &str, pg_adapter_loaded: bool) -> Resu
             ControlFlow::Continue(())
         }
     }
-    let mut visitor = Arithmetic { pg_adapter_loaded };
+    let mut visitor = Arithmetic { caps };
     if let ControlFlow::Break(error) = VisitMut::visit(&mut statements[0], &mut visitor) {
         return Err(error);
     }
@@ -1029,5 +1070,21 @@ mod tests {
             "{two_arg}"
         );
         assert!(two_arg.contains("to_timestamp(1700000000)"), "{two_arg}");
+    }
+
+    #[test]
+    fn rewrites_multiply_only_when_pg_mul_capability_probed() {
+        let caps = PgAdapterFunctions {
+            core: true,
+            pg_mul: true,
+            pg_to_date: false,
+            pg_to_timestamp: false,
+        };
+        let rewritten = execution_sql_with_pg_adapter_caps("SELECT a * b", caps).unwrap();
+        assert!(rewritten.contains("pg_mul(a, b)"), "{rewritten}");
+        assert!(rewritten.contains("AS \"?column?\""), "{rewritten}");
+
+        let without_mul = execution_sql_with_pg_adapter("SELECT a * b", true).unwrap();
+        assert!(!without_mul.contains("pg_mul("), "{without_mul}");
     }
 }

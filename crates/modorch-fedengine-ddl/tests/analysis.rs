@@ -290,9 +290,27 @@ fn invalid_and_unsupported_casts_are_rejected() {
         "SELECT 1::pg_catalog.int4",
         "SELECT '1 day'::INTERVAL",
         "SELECT '550e8400-e29b-41d4-a716-446655440000'::UUID",
+        "SELECT CAST('0101' AS pg_catalog.bit)",
+        "SELECT CAST('0101' AS bit(4))",
+        "SELECT CAST('0101' AS varbit(8))",
+        "SELECT CAST('0101' AS pg_catalog.varbit)",
     ] {
-        a.analyze(ok_sql).unwrap();
+        let out = a.analyze(ok_sql).unwrap();
+        if ok_sql.contains("pg_catalog.bit") {
+            assert!(
+                out.sql.contains("\"bit\""),
+                "expected quoted unconstrained bit: {}",
+                out.sql
+            );
+            assert!(!out.sql.contains("pg_catalog."), "{}", out.sql);
+        }
     }
+    assert_eq!(
+        a.analyze("SELECT CAST('0101' AS pg_catalog.bit(0))")
+            .unwrap_err()
+            .sqlstate,
+        "0A000"
+    );
 }
 
 #[test]

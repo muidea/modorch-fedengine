@@ -893,6 +893,19 @@ fn unqualify_pg_catalog_json(ty: &mut DataType) {
                 precision: None,
             };
         }
+        DataType::Custom(name, modifiers)
+            if modifiers.is_empty()
+                && Analyzer::parts(name).is_ok_and(|parts| {
+                    parts.len() == 2 && parts[0] == "pg_catalog" && parts[1] == "bit"
+                }) =>
+        {
+            *ty = DataType::Custom(
+                ObjectName(vec![ObjectNamePart::Identifier(Ident::with_quote(
+                    '"', "bit",
+                ))]),
+                vec![],
+            );
+        }
         DataType::Array(ArrayElemTypeDef::AngleBracket(inner))
         | DataType::Array(ArrayElemTypeDef::SquareBracket(inner, _)) => {
             unqualify_pg_catalog_json(inner);
@@ -1008,6 +1021,17 @@ pub(super) fn validate_cast_type(ty: &DataType) -> Result<()> {
                         }
                         return Ok(());
                     }
+                    "bit" | "varbit" => {
+                        if modifiers.len() > 1
+                            || (modifiers.len() == 1
+                                && !modifiers[0].trim().parse::<u64>().is_ok_and(|n| n > 0))
+                        {
+                            return Err(EngineError::unsupported(
+                                "cast target type modifier is not supported",
+                            ));
+                        }
+                        return Ok(());
+                    }
                     _ => {}
                 }
                 if matches!(
@@ -1016,8 +1040,6 @@ pub(super) fn validate_cast_type(ty: &DataType) -> Result<()> {
                         | "oid"
                         | "name"
                         | "money"
-                        | "bit"
-                        | "varbit"
                         | "xml"
                         | "inet"
                         | "cidr"
@@ -1094,8 +1116,6 @@ pub(super) fn validate_cast_type(ty: &DataType) -> Result<()> {
                         | "macaddr"
                         | "macaddr8"
                         | "xml"
-                        | "bit"
-                        | "varbit"
                         | "tsvector"
                         | "tsquery"
                         | "line"
@@ -1176,6 +1196,13 @@ pub(super) fn validate_cast_type(ty: &DataType) -> Result<()> {
             {
                 return Ok(());
             }
+            if matches!(base, "bit" | "varbit")
+                && (modifiers.is_empty()
+                    || (modifiers.len() == 1
+                        && modifiers[0].trim().parse::<u64>().is_ok_and(|n| n > 0)))
+            {
+                return Ok(());
+            }
             if parts.len() > 1 {
                 return Err(EngineError::new("42704", "cast target type does not exist"));
             }
@@ -1219,6 +1246,9 @@ pub(super) fn validate_cast_type(ty: &DataType) -> Result<()> {
         "CHARACTER",
         "CHARACTER VARYING",
         "BPCHAR",
+        "BIT",
+        "BIT VARYING",
+        "VARBIT",
         "TEXT",
         "BLOB",
         "BYTEA",

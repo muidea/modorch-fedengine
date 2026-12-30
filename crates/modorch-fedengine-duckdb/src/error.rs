@@ -130,6 +130,7 @@ pub(super) fn engine_error(e: duckdb::Error) -> EngineError {
             &env.source_error.product,
             &env.source_error.code,
             &env.source_error.state,
+            &env.source_error.message,
         );
         return EngineError::new(
             sqlstate,
@@ -144,6 +145,7 @@ pub(super) fn engine_error(e: duckdb::Error) -> EngineError {
             ),
         );
     }
+    let first_line = raw.lines().next().unwrap_or("").trim().to_lowercase();
     let text = diagnostic_body(&raw).to_lowercase();
     let (code, message) = if text.starts_with("out of range error: fqe_pg_temporal_out_of_range:") {
         ("22008", "date/time field value out of range")
@@ -199,6 +201,15 @@ pub(super) fn engine_error(e: duckdb::Error) -> EngineError {
             "21000",
             "more than one row returned by a subquery used as an expression",
         )
+    } else if first_line.starts_with("binder error:")
+        && ((first_line.contains("referenced column ")
+            && first_line.contains("not found in from clause"))
+            || (first_line.contains("table ")
+                && first_line.contains("does not have a column named"))
+            || (first_line.contains("values list ")
+                && first_line.contains("does not have a column named")))
+    {
+        ("42703", "referenced column does not exist")
     } else if text.starts_with("binder error:") && text.contains("ambiguous reference to column") {
         ("42702", "column reference is ambiguous")
     } else if text.starts_with("binder error:") && text.contains("cannot compare values of type ") {
@@ -289,7 +300,7 @@ pub(super) fn map_sqlstate(code: &str) -> &'static str {
     match code {
         "01000" => "01000",
         "08001" => "08001",
-        "08006" => "08006",
+        "08006" | "08S01" => "08006",
         "08P01" => "08P01",
         "0A000" => "0A000",
         "21000" => "21000",
@@ -315,6 +326,7 @@ pub(super) fn map_sqlstate(code: &str) -> &'static str {
         "3D000" => "3D000",
         "3F000" => "3F000",
         "40001" => "40001",
+        "40P01" => "40P01",
         "42501" => "42501",
         "42601" => "42601",
         "42602" => "42602",
@@ -335,10 +347,9 @@ pub(super) fn map_sqlstate(code: &str) -> &'static str {
         "54000" => "54000",
         "55000" => "55000",
         "55P03" => "55P03",
-        "57014" => "57014",
+        "57014" | "HY008" | "HYT00" | "HYT01" => "57014",
         "57P01" => "57P01",
         "58000" => "58000",
-        "HY008" => "57014",
         _ => "XX000",
     }
 }
@@ -407,96 +418,185 @@ pub(super) fn parse_fqe_source_error(raw: &str) -> Option<FqeSourceEnvelope> {
     Some(envelope)
 }
 
-pub(super) fn classify_source_error(product: &str, code: &str, state: &str) -> &'static str {
-    let product = product.to_ascii_lowercase();
+fn is_starrocks_unresolved_column_1064(message: &str) -> bool {
+    (|| -> Option<bool> {
+        let first_line = message.lines().next().unwrap_or("").trim();
+        let rest = first_line.strip_prefix("Getting analyzing error")?;
+        let rest = if let Some(after_loc) = rest
+            .strip_prefix(" at line ")
+            .or_else(|| rest.strip_prefix(" from line "))
+        {
+            fn skip_digits(s: &str) -> Option<&str> {
+                let n = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+                (n > 0).then_some(&s[n..])
+            }
+            let r = skip_digits(after_loc)?;
+            let r = r.strip_prefix(", column ")?;
+            let r = skip_digits(r)?;
+            if let Some(to_rest) = r.strip_prefix(" to line ") {
+                let r = skip_digits(to_rest)?;
+                let r = r.strip_prefix(", column ")?;
+                skip_digits(r)?
+            } else {
+                r
+            }
+        } else {
+            rest
+        };
+        let col_rest = rest.strip_prefix(". Detail message: Column '")?;
+        let col_end = col_rest.find('\'')?;
+        Some(col_end > 0 && &col_rest[col_end..] == "' cannot be resolved.")
+    })()
+    .unwrap_or(false)
+}
+
+pub(super) fn classify_source_error(
+    product: &str,
+    code: &str,
+    state: &str,
+    message: &str,
+) -> &'static str {
+    let product = product.trim().to_ascii_lowercase();
     let mapped = match product.as_str() {
-        "mysql" | "mariadb" => match code {
+        "mysql" | "mariadb" | "starrocks" => match code {
             "1242" => Some("21000"),
-            "1050" => Some("42P07"),
+            "1044" | "1142" | "1143" | "1370" => Some("42501"),
+            "1045" => Some("28P01"),
+            "1048" | "1364" => Some("23502"),
+            "1050" | "1061" => Some("42P07"),
             "1052" => Some("42702"),
             "1054" => Some("42703"),
-            "1146" => Some("42P01"),
-            "1142" | "1143" | "1370" => Some("42501"),
-            "1045" => Some("28P01"),
-            "1064" => Some("42601"),
+            "1060" => Some("42701"),
             "1062" => Some("23505"),
-            "1451" | "1452" => Some("23503"),
-            "1048" | "1364" => Some("23502"),
-            "3819" | "4025" => Some("23514"),
+            "1064" => {
+                if matches!(product.as_str(), "mysql" | "starrocks")
+                    && is_starrocks_unresolved_column_1064(message)
+                {
+                    Some("42703")
+                } else {
+                    Some("42601")
+                }
+            }
+            "1091" => Some("42704"),
+            "1146" => Some("42P01"),
             "1205" | "3572" => Some("55P03"),
+            "1213" => Some("40P01"),
+            "1264" | "1690" => Some("22003"),
+            "1265" | "1366" => Some("22P02"),
+            "1292" => Some("22007"),
+            "1305" => Some("42883"),
             "1317" | "3024" => Some("57014"),
-            "2002" | "2003" | "2006" | "2013" | "2055" => Some("08006"),
-            "1265" => Some("22P02"),
+            "1365" => Some("22012"),
             "1406" => Some("22001"),
+            "1451" | "1452" => Some("23503"),
+            "2002" | "2003" | "2006" | "2013" | "2055" => Some("08006"),
+            "3819" | "4025" => Some("23514"),
             _ => None,
         },
         "oracle" => match code {
-            "1839" | "1841" | "1843" | "1847" | "1848" | "1849" | "1850" | "1851" | "1852"
-            | "1865" => Some("22008"),
-            "1830" | "1840" | "1858" | "1861" => Some("22007"),
-            "942" => Some("42P01"),
+            "1" => Some("23505"),
+            "54" | "30006" => Some("55P03"),
+            "60" => Some("40P01"),
+            "900" | "907" | "923" | "933" | "936" => Some("42601"),
             "904" => Some("42703"),
             "918" => Some("42702"),
+            "942" => Some("42P01"),
+            "955" => Some("42P07"),
+            "1013" => Some("57014"),
+            "1017" | "28000" | "28001" => Some("28P01"),
             "1031" => Some("42501"),
-            "1017" => Some("28P01"),
+            "1400" | "1407" => Some("23502"),
             "1427" => Some("21000"),
+            "1430" => Some("42701"),
+            "1438" => Some("22003"),
             "1476" => Some("22012"),
             "1722" => Some("22P02"),
-            "1" => Some("23505"),
-            "1400" => Some("23502"),
+            "1830" | "1840" | "1858" | "1861" => Some("22007"),
+            "1839" | "1841" | "1843" | "1847" | "1848" | "1849" | "1850" | "1851" | "1852"
+            | "1865" => Some("22008"),
             "2290" => Some("23514"),
             "2291" | "2292" => Some("23503"),
-            "54" => Some("55P03"),
-            "1013" => Some("57014"),
             "3113" | "3114" | "3135" | "12541" => Some("08006"),
+            "12899" => Some("22001"),
             _ => None,
         },
         "sqlserver" => match code {
-            "242" | "296" => Some("22008"),
-            "241" | "295" => Some("22007"),
+            "102" | "156" => Some("42601"),
             "207" => Some("42703"),
             "208" => Some("42P01"),
             "209" => Some("42702"),
+            "220" | "232" | "8115" => Some("22003"),
             "229" => Some("42501"),
+            "241" | "295" => Some("22007"),
+            "242" | "296" => Some("22008"),
+            "245" | "8169" => Some("22P02"),
             "512" => Some("21000"),
-            "2627" | "2601" => Some("23505"),
             "515" => Some("23502"),
+            "547" => Some("23514"),
+            "1205" => Some("40P01"),
             "1222" => Some("55P03"),
+            "2601" | "2627" => Some("23505"),
+            "2628" | "8152" => Some("22001"),
+            "2705" => Some("42701"),
+            "2714" => Some("42P07"),
+            "8134" => Some("22012"),
             "18456" => Some("28P01"),
             _ => None,
         },
         "db2" => match code {
-            "-181" => Some("22008"),
             "-180" | "-20448" => Some("22007"),
+            "-181" => Some("22008"),
+            "-204" => Some("42704"),
+            "-407" => Some("23502"),
+            "-413" | "-802" => Some("22003"),
+            "-530" | "-531" | "-532" => Some("23503"),
+            "-545" => Some("23514"),
+            "-551" | "-552" => Some("42501"),
+            "-601" => Some("42P07"),
+            "-801" => Some("22012"),
+            "-803" => Some("23505"),
+            "-911" | "-913" => Some("40P01"),
+            "-30082" => Some("28P01"),
             _ => None,
         },
         "dameng" => match code {
+            "-2007" => Some("42601"),
+            "-2103" | "-2124" => Some("42P07"),
+            "-2106" => Some("42P01"),
+            "-2111" => Some("42703"),
+            "-2112" => Some("42701"),
+            "-2229" | "-2670" | "-6407" | "-6409" => Some("55P03"),
+            "-2501" => Some("28P01"),
+            "-5504" => Some("42501"),
+            "-6102" | "-6108" | "-6111" | "-6116" | "-6119" => Some("22003"),
+            "-6105" => Some("22P02"),
+            "-6112" | "-6114" | "-6118" | "-6121" => Some("22007"),
+            "-6169" | "-6170" => Some("22001"),
             "-6602" => Some("23505"),
-            "-6609" => Some("23502"),
             "-6604" | "-6605" => Some("23514"),
             "-6606" | "-6607" => Some("23503"),
-            "-6102" | "-6108" | "-6111" | "-6116" | "-6119" => Some("22003"),
-            "-6169" | "-6170" => Some("22001"),
-            "-6112" | "-6114" | "-6118" | "-6121" => Some("22007"),
-            "-6105" => Some("22P02"),
+            "-6609" => Some("23502"),
             _ => None,
         },
         "hana" => match code {
-            "301" => Some("23505"),
-            "287" => Some("23502"),
-            "461" | "462" => Some("23503"),
-            "456" | "457" | "677" => Some("23514"),
-            "293" | "314" | "339" => Some("22003"),
-            "274" => Some("22001"),
-            "303" => Some("22007"),
+            "10" => Some("28P01"),
             "131" | "146" => Some("55P03"),
+            "133" => Some("40P01"),
+            "257" => Some("42601"),
             "258" => Some("42501"),
             "259" => Some("42P01"),
             "260" => Some("42703"),
             "268" => Some("42702"),
+            "274" => Some("22001"),
+            "287" => Some("23502"),
+            "288" | "289" | "290" => Some("42P07"),
+            "293" | "314" | "339" => Some("22003"),
+            "301" => Some("23505"),
+            "303" => Some("22007"),
             "304" => Some("22012"),
             "305" => Some("21000"),
-            "10" => Some("28P01"),
+            "456" | "457" | "677" => Some("23514"),
+            "461" | "462" => Some("23503"),
             _ => None,
         },
         _ => None,
@@ -610,7 +710,7 @@ mod tests {
             ("hana", "131", "HY000", "55P03"),
         ] {
             assert_eq!(
-                classify_source_error(product, code, state),
+                classify_source_error(product, code, state, ""),
                 want,
                 "{product}/{code}"
             );
@@ -713,7 +813,113 @@ mod tests {
         assert_eq!(map_sqlstate("42S02"), "42P01");
         assert_eq!(map_sqlstate("42S22"), "42703");
         assert_eq!(map_sqlstate("HY008"), "57014");
-        assert_eq!(classify_source_error("mysql", "1050", "42S01"), "42P07");
-        assert_eq!(classify_source_error("odbc", "", "42S01"), "42P07");
+        assert_eq!(classify_source_error("mysql", "1050", "42S01", ""), "42P07");
+        assert_eq!(classify_source_error("odbc", "", "42S01", ""), "42P07");
+        assert_eq!(map_sqlstate("40P01"), "40P01");
+        assert_eq!(map_sqlstate("08S01"), "08006");
+        assert_eq!(map_sqlstate("HYT00"), "57014");
+        assert_eq!(map_sqlstate("HYT01"), "57014");
+        assert_eq!(
+            classify_source_error(
+                "starrocks",
+                "1064",
+                "42000",
+                "Getting analyzing error at line 1, column 8 to line 1, column 11. Detail message: Column 'foo' cannot be resolved."
+            ),
+            "42703"
+        );
+        assert_eq!(
+            classify_source_error(
+                "mysql",
+                "1064",
+                "42000",
+                "Getting analyzing error. Detail message: Column 'bar' cannot be resolved."
+            ),
+            "42703"
+        );
+        assert_eq!(
+            classify_source_error(
+                "starrocks",
+                "1064",
+                "42000",
+                "Getting syntax error at line 1, column 8"
+            ),
+            "42601"
+        );
+        assert_eq!(
+            classify_source_error(
+                "starrocks",
+                "1064",
+                "42000",
+                "prefix Getting analyzing error. Detail message: Column 'bar' cannot be resolved."
+            ),
+            "42601"
+        );
+        for (product, code, state, want) in [
+            ("mysql", "1044", "42000", "42501"),
+            ("mysql", "1060", "42S21", "42701"),
+            ("mysql", "1061", "42000", "42P07"),
+            ("mysql", "1091", "42000", "42704"),
+            ("mysql", "1213", "40001", "40P01"),
+            ("mysql", "1264", "22003", "22003"),
+            ("mysql", "1690", "22003", "22003"),
+            ("mysql", "1366", "HY000", "22P02"),
+            ("mysql", "1292", "22007", "22007"),
+            ("mysql", "1305", "42000", "42883"),
+            ("mysql", "1365", "22012", "22012"),
+            ("oracle", "60", "HY000", "40P01"),
+            ("oracle", "900", "42000", "42601"),
+            ("oracle", "955", "42000", "42P07"),
+            ("oracle", "28000", "HY000", "28P01"),
+            ("oracle", "1407", "23000", "23502"),
+            ("oracle", "1430", "42000", "42701"),
+            ("oracle", "1438", "22003", "22003"),
+            ("oracle", "30006", "HY000", "55P03"),
+            ("oracle", "12899", "22001", "22001"),
+            ("sqlserver", "102", "42000", "42601"),
+            ("sqlserver", "547", "23000", "23514"),
+            ("sqlserver", "1205", "40001", "40P01"),
+            ("sqlserver", "2628", "22001", "22001"),
+            ("sqlserver", "8134", "22012", "22012"),
+            ("db2", "-204", "42S02", "42704"),
+            ("db2", "-530", "23503", "23503"),
+            ("db2", "-803", "23505", "23505"),
+            ("db2", "-911", "40001", "40P01"),
+            ("db2", "-30082", "08001", "28P01"),
+            ("dameng", "-2007", "42000", "42601"),
+            ("dameng", "-2103", "42000", "42P07"),
+            ("dameng", "-2106", "42000", "42P01"),
+            ("dameng", "-2111", "42000", "42703"),
+            ("dameng", "-2112", "42000", "42701"),
+            ("dameng", "-2229", "HY000", "55P03"),
+            ("dameng", "-2501", "28000", "28P01"),
+            ("dameng", "-5504", "42000", "42501"),
+            ("hana", "133", "40001", "40P01"),
+            ("hana", "257", "42000", "42601"),
+            ("hana", "288", "42000", "42P07"),
+        ] {
+            assert_eq!(
+                classify_source_error(product, code, state, ""),
+                want,
+                "{product}/{code}"
+            );
+        }
+        for (msg, want) in [
+            (
+                "Binder Error: Referenced column \"foo\" not found in FROM clause!\nCandidate bindings: \"bar\"",
+                "42703",
+            ),
+            (
+                "Binder Error: Table \"t\" does not have a column named \"foo\"",
+                "42703",
+            ),
+            (
+                "Binder Error: Values list \"v\" does not have a column named \"x\"",
+                "42703",
+            ),
+        ] {
+            let err = duckdb::Error::DuckDBFailure(duckdb::ffi::Error::new(1), Some(msg.into()));
+            assert_eq!(engine_error(err).sqlstate, want, "{msg}");
+        }
     }
 }

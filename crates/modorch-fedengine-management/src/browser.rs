@@ -261,6 +261,7 @@ impl Browser {
         self.route_in_namespace_with_timezone(method, uri, headers, body, namespace, route)
             .await
             .map(|(value, _)| value)
+            .map_err(|(err, _)| err)
     }
     pub(crate) async fn route_in_namespace_with_timezone(
         &self,
@@ -270,25 +271,32 @@ impl Browser {
         body: &Bytes,
         namespace: Option<&str>,
         route: &[&str],
-    ) -> Result<(Value, Option<String>)> {
+    ) -> std::result::Result<(Value, Option<String>), (EngineError, Option<String>)> {
         match route {
             ["queries", id] if *method == Method::POST => {
-                let tz = resolve_request_timezone(uri, headers)?;
+                let tz = resolve_request_timezone(uri, headers).map_err(|e| (e, None))?;
                 let tz_display = tz.display.clone();
-                let input: Start = serde_json::from_slice(body)
-                    .map_err(|_| EngineError::config("invalid query request"))?;
-                let view = self.start(id, input, tz, namespace).await?;
+                let input: Start = serde_json::from_slice(body).map_err(|_| {
+                    (
+                        EngineError::config("invalid query request"),
+                        Some(tz_display.clone()),
+                    )
+                })?;
+                let view = self
+                    .start(id, input, tz, namespace)
+                    .await
+                    .map_err(|e| (e, Some(tz_display.clone())))?;
                 Ok((view, Some(tz_display)))
             }
             ["queries", id] if *method == Method::GET => {
-                Ok((self.job(id, false, namespace)?, None))
+                Ok((self.job(id, false, namespace).map_err(|e| (e, None))?, None))
             }
             ["queries", id, "cancel"] if *method == Method::POST => {
-                Ok((self.job(id, true, namespace)?, None))
+                Ok((self.job(id, true, namespace).map_err(|e| (e, None))?, None))
             }
             [kind @ ("schemas" | "objects" | "object")] if *method == Method::GET => {
                 let p = axum::extract::Query::<Parameters>::try_from_uri(uri)
-                    .map_err(|_| EngineError::config("invalid browser parameters"))?
+                    .map_err(|_| (EngineError::config("invalid browser parameters"), None))?
                     .0;
                 if p.offset > 1_000_000
                     || p.search.len() > 256
@@ -296,8 +304,9 @@ impl Browser {
                     || p.object.len() > 256
                     || (p.offset > 0 && p.stamp.is_none())
                 {
-                    return Err(EngineError::config(
-                        "invalid pagination or missing snapshot stamp",
+                    return Err((
+                        EngineError::config("invalid pagination or missing snapshot stamp"),
+                        None,
                     ));
                 }
                 let ctx = self
@@ -308,13 +317,21 @@ impl Browser {
                         p.revision,
                         p.stamp.as_deref(),
                     )
-                    .await?;
-                let value = self.directory(kind, &p, &ctx).await?;
+                    .await
+                    .map_err(|e| (e, None))?;
+                let value = self
+                    .directory(kind, &p, &ctx)
+                    .await
+                    .map_err(|e| (e, None))?;
                 self.context(namespace, &p.database, p.oid, p.revision, Some(&ctx.stamp))
-                    .await?;
+                    .await
+                    .map_err(|e| (e, None))?;
                 Ok((value, None))
             }
-            _ => Err(EngineError::new("42704", "browser route does not exist")),
+            _ => Err((
+                EngineError::new("42704", "browser route does not exist"),
+                None,
+            )),
         }
     }
     async fn sql(&self, ctx: &Context, sql: String, limit: usize) -> Result<QueryResult> {
@@ -705,7 +722,26 @@ impl Browser {
                 job.running=false;
                 match result {
                     Ok(result) => { job.view["status"]=json!("succeeded"); job.view["result"]=json!(result); },
-                    Err(e) => { job.view["status"]=json!(if e.sqlstate=="57014" {"canceled"} else {"failed"}); job.view["error"]=json!({"code":e.sqlstate,"message":e.message}); }
+                    Err(e) => {
+                        let detail =
+                            modorch_fedengine_pg_compat::format_error_detail("http", &e);
+                        tracing::warn!(
+                            sqlstate = e.sqlstate,
+                            error_detail = %detail,
+                            message = %e.message,
+                            "http browser query failed"
+                        );
+                        job.view["status"] = json!(if e.sqlstate == "57014" {
+                            "canceled"
+                        } else {
+                            "failed"
+                        });
+                        job.view["error"] = json!({
+                            "code": e.sqlstate,
+                            "message": e.message,
+                            "error_detail": detail,
+                        });
+                    }
                 }
                 job.view["elapsed_ms"]=json!(started.elapsed().as_millis() as u64);
             }

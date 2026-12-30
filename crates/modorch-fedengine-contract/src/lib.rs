@@ -69,6 +69,8 @@ impl PgType {
             Self::Catalog(1231) => "DECIMAL(38,10)[]",
             Self::Catalog(2951) => "UUID[]",
             Self::Catalog(199) => "JSON[]",
+            Self::Catalog(1560 | 1562) => "BIT",
+            Self::Catalog(1561) => "BIT[]",
             Self::Catalog(_) => "VARCHAR",
             Self::Bool => "BOOLEAN",
             Self::Int2 => "SMALLINT",
@@ -117,9 +119,8 @@ impl PgType {
         Some(match oid {
             18 | 19 | 22 | 24 | 26 | 28 | 29 | 30 | 194 | 199 | 1000 | 1001 | 1002 | 1003
             | 1005 | 1007 | 1009 | 1014 | 1015 | 1016 | 1017 | 1021 | 1022 | 1028 | 1034 | 1115
-            | 1182 | 1183 | 1185 | 1187 | 1231 | 1270 | 2205 | 2206 | 2277 | 2951 => {
-                Self::Catalog(oid)
-            }
+            | 1182 | 1183 | 1185 | 1187 | 1231 | 1270 | 1560 | 1561 | 1562 | 2205 | 2206 | 2277
+            | 2951 => Self::Catalog(oid),
             16 => Self::Bool,
             21 => Self::Int2,
             23 => Self::Int4,

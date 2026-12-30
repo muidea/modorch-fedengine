@@ -286,7 +286,15 @@ async fn dispatch(
                 }
             }
             Ok((value, None)) => (StatusCode::OK, axum::Json(value)).into_response(),
-            Err(error) => error_response(error),
+            Err((error, Some(tz_display))) => {
+                let mut resp = error_response(error);
+                if let Ok(header_val) = HeaderValue::from_str(&tz_display) {
+                    resp.headers_mut()
+                        .insert(HeaderName::from_static("x-time-zone"), header_val);
+                }
+                resp
+            }
+            Err((error, None)) => error_response(error),
         };
     }
     let (request, writing) = match decode(&method, &uri, &headers, &body, namespace, route) {
@@ -348,9 +356,20 @@ fn error_response(error: EngineError) -> Response {
         "53300" | "54000" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
+    let error_detail = modorch_fedengine_pg_compat::format_error_detail("http", &error);
+    tracing::warn!(
+        sqlstate = error.sqlstate,
+        error_detail = %error_detail,
+        message = %error.message,
+        "http management error response"
+    );
     (
         status,
-        axum::Json(json!({"error":error.message,"code":error.sqlstate})),
+        axum::Json(json!({
+            "error": error.message,
+            "code": error.sqlstate,
+            "error_detail": error_detail,
+        })),
     )
         .into_response()
 }

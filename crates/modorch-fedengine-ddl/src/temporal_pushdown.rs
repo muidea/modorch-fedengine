@@ -106,6 +106,8 @@ struct Ctx<'a> {
     col_case_unqualified: BTreeMap<String, String>,
     col_exact_any: BTreeSet<String>,
     table_ref_case: BTreeMap<String, String>,
+    tz_cols_by_relation: BTreeMap<String, BTreeSet<String>>,
+    tz_cols_unqualified: BTreeSet<String>,
 }
 
 /// Curated IANA -> Microsoft Windows timezone mapping for SQL Server `AT TIME ZONE`.
@@ -260,12 +262,31 @@ pub(crate) fn try_rewrite(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn try_rewrite_with_cases(
     query: &Query,
     source: &DataSourceDefinition,
     session_timezone_raw: &str,
     mysql_tz_available: Option<bool>,
     remote_table_columns: &BTreeMap<String, Vec<String>>,
+) -> Result<Option<String>> {
+    try_rewrite_with_cases_and_tz(
+        query,
+        source,
+        session_timezone_raw,
+        mysql_tz_available,
+        remote_table_columns,
+        &BTreeMap::new(),
+    )
+}
+
+pub(crate) fn try_rewrite_with_cases_and_tz(
+    query: &Query,
+    source: &DataSourceDefinition,
+    session_timezone_raw: &str,
+    mysql_tz_available: Option<bool>,
+    remote_table_columns: &BTreeMap<String, Vec<String>>,
+    remote_tz_columns: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Option<String>> {
     if !query_contains_temporal_expr(query) {
         return Ok(None);
@@ -345,8 +366,11 @@ pub(crate) fn try_rewrite_with_cases(
         col_case_unqualified: BTreeMap::new(),
         col_exact_any: BTreeSet::new(),
         table_ref_case: BTreeMap::new(),
+        tz_cols_by_relation: BTreeMap::new(),
+        tz_cols_unqualified: BTreeSet::new(),
     };
     load_remote_column_cases(&mut ctx, select, remote_table_columns);
+    load_remote_tz_columns(&mut ctx, select, remote_tz_columns);
 
     let Some(remote_sql) = render_select(&ctx, query, select) else {
         return Ok(None);
@@ -528,6 +552,34 @@ fn string_const(expr: &Expr) -> Option<String> {
             }
         }
         _ => None,
+    }
+}
+
+fn exact_pg_catalog_type_name(dt: &DataType) -> Option<String> {
+    match dt {
+        DataType::Custom(name, mods) if mods.is_empty() => match name.0.as_slice() {
+            [ObjectNamePart::Identifier(id)] => {
+                if id.quote_style.is_some() && id.value != id.value.to_ascii_lowercase() {
+                    None
+                } else {
+                    Some(id.value.to_ascii_lowercase())
+                }
+            }
+            [
+                ObjectNamePart::Identifier(schema),
+                ObjectNamePart::Identifier(id),
+            ] => {
+                let schema_ok = if schema.quote_style.is_some() {
+                    schema.value == "pg_catalog"
+                } else {
+                    schema.value.eq_ignore_ascii_case("pg_catalog")
+                };
+                let id_ok = id.quote_style.is_none() || id.value == id.value.to_ascii_lowercase();
+                (schema_ok && id_ok).then(|| id.value.to_ascii_lowercase())
+            }
+            _ => None,
+        },
+        _ => Some(normalize_type_name(dt)),
     }
 }
 
@@ -959,8 +1011,78 @@ fn is_known_naive_temporal_expr(expr: &Expr) -> bool {
     }
 }
 
-fn is_known_timestamptz_expr(expr: &Expr, session_tz: &SessionTimeZone) -> bool {
-    if extract_const_timestamptz_utc(expr, session_tz).is_some() {
+fn load_remote_tz_columns(
+    ctx: &mut Ctx<'_>,
+    select: &Select,
+    remote_tz_columns: &BTreeMap<String, BTreeSet<String>>,
+) {
+    if remote_tz_columns.is_empty() {
+        return;
+    }
+    let mut relations = Vec::new();
+    for twj in &select.from {
+        collect_select_relations(&twj.relation, &mut relations);
+        for j in &twj.joins {
+            collect_select_relations(&j.relation, &mut relations);
+        }
+    }
+    for (name, alias) in relations {
+        let Some(parts) = crate::pushdown::object_parts_pub(name) else {
+            continue;
+        };
+        if parts.len() != 3 {
+            continue;
+        }
+        let key = format!(
+            "{}.{}",
+            parts[1].to_ascii_lowercase(),
+            parts[2].to_ascii_lowercase()
+        );
+        let Some(tz_cols) = remote_tz_columns.get(&key) else {
+            continue;
+        };
+        let mut rel_keys = vec![parts[2].to_ascii_lowercase()];
+        if let Some(a) = alias
+            && !a.trim().is_empty()
+        {
+            rel_keys.push(a.trim().to_ascii_lowercase());
+        }
+        for rk in rel_keys {
+            let entry = ctx.tz_cols_by_relation.entry(rk).or_default();
+            for col in tz_cols {
+                entry.insert(col.to_ascii_lowercase());
+            }
+        }
+        for col in tz_cols {
+            ctx.tz_cols_unqualified.insert(col.to_ascii_lowercase());
+        }
+    }
+}
+
+fn is_known_timestamptz_column(ctx: &Ctx<'_>, expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(id) => ctx
+            .tz_cols_unqualified
+            .contains(&id.value.to_ascii_lowercase()),
+        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+            [rel, col] => ctx
+                .tz_cols_by_relation
+                .get(&rel.value.to_ascii_lowercase())
+                .is_some_and(|cols| cols.contains(&col.value.to_ascii_lowercase())),
+            [_, _, rel, col] => ctx
+                .tz_cols_by_relation
+                .get(&rel.value.to_ascii_lowercase())
+                .is_some_and(|cols| cols.contains(&col.value.to_ascii_lowercase())),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_known_timestamptz_expr(ctx: &Ctx<'_>, expr: &Expr) -> bool {
+    if extract_const_timestamptz_utc(expr, ctx.session_tz).is_some()
+        || is_known_timestamptz_column(ctx, expr)
+    {
         return true;
     }
     match expr {
@@ -973,14 +1095,15 @@ fn is_known_timestamptz_expr(expr: &Expr, session_tz: &SessionTimeZone) -> bool 
             };
             match name.as_str() {
                 "to_timestamp" => args.len() == 2,
-                "min" | "max" => args.len() == 1 && is_known_timestamptz_expr(args[0], session_tz),
-                "coalesce" => {
+                "min" | "max" => args.len() == 1 && is_known_timestamptz_expr(ctx, args[0]),
+                "nullif" => args.len() == 2 && is_known_timestamptz_expr(ctx, args[0]),
+                "coalesce" | "greatest" | "least" => {
                     let mut saw = false;
                     for a in args {
                         if matches!(a, Expr::Value(v) if matches!(v.value, Value::Null)) {
                             continue;
                         }
-                        if !is_known_timestamptz_expr(a, session_tz) {
+                        if !is_known_timestamptz_expr(ctx, a) {
                             return false;
                         }
                         saw = true;
@@ -990,12 +1113,37 @@ fn is_known_timestamptz_expr(expr: &Expr, session_tz: &SessionTimeZone) -> bool 
                 _ => false,
             }
         }
+        Expr::Case {
+            conditions,
+            else_result,
+            ..
+        } => {
+            let mut saw = false;
+            for w in conditions {
+                if matches!(w.result, Expr::Value(ref v) if matches!(v.value, Value::Null)) {
+                    continue;
+                }
+                if !is_known_timestamptz_expr(ctx, &w.result) {
+                    return false;
+                }
+                saw = true;
+            }
+            if let Some(el) = else_result
+                && !matches!(el.as_ref(), Expr::Value(v) if matches!(v.value, Value::Null))
+            {
+                if !is_known_timestamptz_expr(ctx, el) {
+                    return false;
+                }
+                saw = true;
+            }
+            saw
+        }
         Expr::BinaryOp {
             left,
             op: BinaryOperator::Plus | BinaryOperator::Minus,
             right,
-        } if parse_fixed_interval(right).is_some() => is_known_timestamptz_expr(left, session_tz),
-        Expr::Nested(inner) => is_known_timestamptz_expr(inner, session_tz),
+        } if parse_fixed_interval(right).is_some() => is_known_timestamptz_expr(ctx, left),
+        Expr::Nested(inner) => is_known_timestamptz_expr(ctx, inner),
         _ => false,
     }
 }
@@ -1214,15 +1362,11 @@ fn build_outer_projection(cols: &[OuterCol], star: bool) -> Option<String> {
         return Some("*".into());
     }
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut needs_wrap = false;
     for c in cols {
         *counts.entry(c.alias.to_ascii_lowercase()).or_default() += 1;
-        if c.kind != OuterColKind::PassThrough {
-            needs_wrap = true;
-        }
     }
     if counts.values().any(|&n| n > 1) {
-        return if needs_wrap { None } else { Some("*".into()) };
+        return None;
     }
     let parts = cols
         .iter()
@@ -1673,7 +1817,7 @@ fn render_cast(ctx: &Ctx<'_>, whole: &Expr, inner: &Expr, data_type: &DataType) 
         });
     }
 
-    let tname = normalize_type_name(data_type);
+    let tname = exact_pg_catalog_type_name(data_type)?;
     let inner_sql = render_expr(ctx, inner)?;
     match tname.as_str() {
         "text" | "varchar" => Some(match ctx.family {
@@ -1690,9 +1834,6 @@ fn render_cast(ctx: &Ctx<'_>, whole: &Expr, inner: &Expr, data_type: &DataType) 
         | "float8" | "double" | "date" => {
             if matches!(ctx.family, DialectFamily::MySql | DialectFamily::StarRocks) {
                 return match tname.as_str() {
-                    "int2" | "int4" | "int8" | "integer" | "bigint" => {
-                        Some(format!("CAST({inner_sql} AS SIGNED)"))
-                    }
                     "date" => Some(format!("CAST({inner_sql} AS DATE)")),
                     _ => None,
                 };
@@ -1723,6 +1864,7 @@ fn render_cast(ctx: &Ctx<'_>, whole: &Expr, inner: &Expr, data_type: &DataType) 
                             | DialectFamily::Dameng
                             | DialectFamily::SqlServer
                             | DialectFamily::Db2
+                            | DialectFamily::Hana
                     ) {
                         return None;
                     }
@@ -1994,7 +2136,7 @@ fn render_timezone_conversion(ctx: &Ctx<'_>, tz_raw: &str, expr: &Expr) -> Optio
         let arg = render_expr(ctx, expr)?;
         return Some(format!("({arg} AT TIME ZONE {})", sql_single_quote(tz_raw)));
     }
-    if !is_known_timestamptz_expr(expr, ctx.session_tz) {
+    if !is_known_timestamptz_expr(ctx, expr) {
         return None;
     }
     let arg = render_expr(ctx, expr)?;
@@ -2045,16 +2187,17 @@ fn render_timezone_conversion(ctx: &Ctx<'_>, tz_raw: &str, expr: &Expr) -> Optio
 }
 
 fn non_utc_requires_naive(ctx: &Ctx<'_>, expr: &Expr) -> bool {
+    if is_known_timestamptz_expr(ctx, expr) {
+        return true;
+    }
     if ctx.session_tz.is_utc {
         return false;
     }
-    if is_known_timestamptz_expr(expr, ctx.session_tz) {
-        return true;
-    }
     match ctx.family {
-        DialectFamily::MySql | DialectFamily::Oracle | DialectFamily::Dameng => {
-            !is_known_naive_temporal_expr(expr)
-        }
+        DialectFamily::MySql
+        | DialectFamily::Oracle
+        | DialectFamily::Dameng
+        | DialectFamily::SqlServer => !is_known_naive_temporal_expr(expr),
         _ => false,
     }
 }
@@ -2065,9 +2208,7 @@ fn render_date_trunc(ctx: &Ctx<'_>, unit_expr: &Expr, val: &Expr) -> Option<Stri
     if ctx.family == DialectFamily::Postgres {
         let arg = render_expr(ctx, val)?;
         if !ctx.session_tz.is_utc {
-            if ctx.kind == DataSourceKind::Greenplum
-                || !is_known_timestamptz_expr(val, ctx.session_tz)
-            {
+            if ctx.kind == DataSourceKind::Greenplum || !is_known_timestamptz_expr(ctx, val) {
                 return None;
             }
             return Some(format!(
@@ -2158,6 +2299,14 @@ fn render_date_trunc(ctx: &Ctx<'_>, unit_expr: &Expr, val: &Expr) -> Option<Stri
 }
 
 fn render_extract(ctx: &Ctx<'_>, unit: &str, val: &Expr) -> Option<String> {
+    if unit == "second"
+        && matches!(
+            ctx.family,
+            DialectFamily::MySql | DialectFamily::StarRocks | DialectFamily::SqlServer
+        )
+    {
+        return None;
+    }
     if ctx.family != DialectFamily::Postgres && non_utc_requires_naive(ctx, val) {
         return None;
     }
@@ -2186,7 +2335,7 @@ fn render_to_char(ctx: &Ctx<'_>, val: &Expr, fmt: &Expr) -> Option<String> {
     if ctx.family == DialectFamily::Postgres {
         let arg = render_expr(ctx, val)?;
         if !ctx.session_tz.is_utc {
-            if !is_known_timestamptz_expr(val, ctx.session_tz) {
+            if !is_known_timestamptz_expr(ctx, val) {
                 return None;
             }
             return Some(format!(
@@ -2409,6 +2558,100 @@ mod tests {
         assert!(
             cased.contains("\"TS_COL\"") && cased.contains("\"D_COL\""),
             "{cased}"
+        );
+
+        // Duplicate aliases rejected even without outer casts.
+        let dup_cols = vec![
+            OuterCol {
+                alias: "x".into(),
+                kind: OuterColKind::PassThrough,
+            },
+            OuterCol {
+                alias: "X".into(),
+                kind: OuterColKind::PassThrough,
+            },
+        ];
+        assert!(build_outer_projection(&dup_cols, false).is_none());
+
+        // EXTRACT(SECOND ...) rejected on MySQL, StarRocks, SQL Server.
+        let sr = source(DataSourceKind::Starrocks, "sr_src");
+        for src in [&my, &sr, &ss] {
+            assert!(
+                rewrite_one(
+                    &format!(
+                        "SELECT EXTRACT(SECOND FROM ts_col) AS s FROM {}.s.events",
+                        src.catalog_alias
+                    ),
+                    src,
+                    "UTC",
+                    None
+                )
+                .is_none(),
+                "expected EXTRACT(SECOND) rejected for {:?}",
+                src.kind
+            );
+        }
+
+        // MySQL/StarRocks CAST(... AS int4) must NOT emit lossy CAST(... AS SIGNED).
+        for src in [&my, &sr] {
+            let out = rewrite_one(
+                &format!(
+                    "SELECT to_date(d_str, 'YYYY-MM-DD') AS d, CAST(n AS int4) AS ni FROM {}.erp.events",
+                    src.catalog_alias
+                ),
+                src,
+                "UTC",
+                None,
+            );
+            assert!(
+                out.is_none(),
+                "expected no SIGNED cast for {:?}: {out:?}",
+                src.kind
+            );
+        }
+
+        // HANA bare numeric cast rejected.
+        assert!(
+            rewrite_one(
+                "SELECT to_date(d_str, 'YYYY-MM-DD') AS d, CAST(n AS numeric) AS nn FROM hn_src.app.events",
+                &hana,
+                "UTC",
+                None,
+            )
+            .is_none()
+        );
+
+        // TZ-aware remote column blocked for date_trunc/extract/to_char even in UTC.
+        let mut tz_map = BTreeMap::new();
+        tz_map.insert(
+            "dbo.events".to_string(),
+            BTreeSet::from(["ts_tz".to_string()]),
+        );
+        for qsql in [
+            "SELECT date_trunc('day', ts_tz) AS d FROM ss_src.dbo.events",
+            "SELECT EXTRACT(HOUR FROM ts_tz) AS h FROM ss_src.dbo.events",
+            "SELECT to_char(ts_tz, 'YYYY-MM-DD') AS c FROM ss_src.dbo.events",
+        ] {
+            let mut stmts = Analyzer::parse(qsql).unwrap();
+            let Statement::Query(q) = stmts.remove(0) else {
+                panic!()
+            };
+            assert!(
+                try_rewrite_with_cases_and_tz(&q, &ss, "UTC", None, &BTreeMap::new(), &tz_map)
+                    .unwrap()
+                    .is_none(),
+                "expected UTC block on TZ-aware col: {qsql}"
+            );
+        }
+        // SQL Server untyped column blocked in non-UTC session.
+        assert!(
+            rewrite_one(
+                "SELECT date_trunc('day', ts_col) AS d FROM ss_src.dbo.events",
+                &ss,
+                "Asia/Shanghai",
+                None,
+            )
+            .is_none()
         );
     }
 }

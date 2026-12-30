@@ -531,7 +531,13 @@ fn check_ddl_capabilities(conn: &Connection, plan: &GuardedDdlPlan) -> Result<()
     validate_capabilities_document(plan.kind, &plan.database, &state, &stage, &document)
 }
 
-fn map_ddl_status_failure(status: &str, state: &str, stage: &str, source_err: &str) -> EngineError {
+fn map_ddl_status_failure(
+    op_id: &str,
+    status: &str,
+    state: &str,
+    stage: &str,
+    source_err: &str,
+) -> EngineError {
     let unknown = !matches!(status, "CONFIRMED_NOT_EXECUTED" | "CONFIRMED_ROLLED_BACK");
     let parsed = decode_source_error(source_err).ok().flatten();
     let explicit_state = (!state.is_empty()).then(|| crate::error::map_sqlstate(state));
@@ -563,17 +569,41 @@ fn map_ddl_status_failure(status: &str, state: &str, stage: &str, source_err: &s
     } else {
         "guarded DDL did not confirm commit"
     };
-    let detail = parsed
+    let detail_msg = parsed
         .as_ref()
         .map(|s| s.message.as_str())
         .filter(|m| !m.is_empty())
         .unwrap_or(default_msg);
     let msg = if stage.is_empty() {
-        detail.to_string()
+        detail_msg.to_string()
     } else {
-        format!("{detail} (stage: {stage})")
+        format!("{detail_msg} (stage: {stage})")
     };
-    let err = EngineError::new(sqlstate, msg);
+    let (diag_code, diag_kind) = if unknown {
+        ("DDL_OUTCOME_UNKNOWN", "outcome_unknown")
+    } else {
+        modorch_fedengine_pg_compat::protocol_diagnostic_for_sqlstate(sqlstate)
+    };
+    let mut parts = vec![
+        format!("code={diag_code}"),
+        format!("stage={}", if stage.is_empty() { "ddl" } else { stage }),
+        "origin=fedengine".to_string(),
+        format!("error_kind={diag_kind}"),
+    ];
+    if !op_id.is_empty() {
+        parts.push(format!("operation_id={op_id}"));
+    }
+    if !status.is_empty() {
+        parts.push(format!("execution_status={status}"));
+    }
+    if let Some(src_state) = parsed
+        .as_ref()
+        .map(|s| s.state.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("source_sqlstate={src_state}"));
+    }
+    let err = EngineError::new(sqlstate, msg).with_detail(parts.join("; "));
     if unknown { err.unknown() } else { err }
 }
 
@@ -670,7 +700,13 @@ pub(super) fn execute(
     record_ddl_finish(conn, &op_id, &status, &state, &stage, warnings, &source_err);
 
     if status != "COMMITTED" {
-        return Err(map_ddl_status_failure(&status, &state, &stage, &source_err));
+        return Err(map_ddl_status_failure(
+            &op_id,
+            &status,
+            &state,
+            &stage,
+            &source_err,
+        ));
     }
 
     if let Some(source) = &r.ddl_source {
@@ -1043,6 +1079,7 @@ mod tests {
         assert_eq!(target, "public.items");
 
         let unsupported = map_ddl_status_failure(
+            "op-1",
             "CONFIRMED_NOT_EXECUTED",
             "0A000",
             "source_capability",
@@ -1051,15 +1088,39 @@ mod tests {
         assert_eq!(unsupported.sqlstate, "0A000");
         assert!(!unsupported.outcome_unknown);
         assert!(unsupported.message.contains("not supported"));
+        assert!(
+            unsupported
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("operation_id=op-1")
+        );
 
-        let ro = map_ddl_status_failure("CONFIRMED_NOT_EXECUTED", "25006", "source_preflight", "");
+        let ro = map_ddl_status_failure(
+            "op-2",
+            "CONFIRMED_NOT_EXECUTED",
+            "25006",
+            "source_preflight",
+            "",
+        );
         assert_eq!(ro.sqlstate, "25006");
         assert!(ro.message.contains("read-only"));
 
-        let unknown =
-            map_ddl_status_failure("COMMIT_STATUS_UNKNOWN", "08006", "source_execute", "");
+        let unknown = map_ddl_status_failure(
+            "op-3",
+            "COMMIT_STATUS_UNKNOWN",
+            "08006",
+            "source_execute",
+            r#"{"product":"postgres","state":"57014","code":"","message":"timeout"}"#,
+        );
         assert_eq!(unknown.sqlstate, "08006");
         assert!(unknown.outcome_unknown);
+        let unknown_detail = unknown.detail.as_deref().unwrap();
+        assert!(unknown_detail.contains("code=DDL_OUTCOME_UNKNOWN"));
+        assert!(unknown_detail.contains("error_kind=outcome_unknown"));
+        assert!(unknown_detail.contains("execution_status=COMMIT_STATUS_UNKNOWN"));
+        assert!(unknown_detail.contains("operation_id=op-3"));
+        assert!(unknown_detail.contains("source_sqlstate=57014"));
 
         // Capability identity & read-only checks.
         let cap_base = serde_json::json!({
@@ -1149,6 +1210,7 @@ mod tests {
             .unwrap();
         }
         let mysql_exists = map_ddl_status_failure(
+            "op-4",
             "CONFIRMED_NOT_EXECUTED",
             "HY000",
             "source_execute",

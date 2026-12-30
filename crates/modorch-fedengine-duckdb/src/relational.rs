@@ -104,10 +104,14 @@ fn mysql_default(v: &Value, kind: DataSourceKind) -> Option<MetadataExpression> 
         // COLUMN_DEFAULT IS NOT NULL, while literal string 'NULL' is quoted as "'NULL'".
         return None;
     }
-    let mut expression = MetadataExpression::source(text.to_owned(), DataSourceKind::Mysql)
-        .unwrap_or(MetadataExpression {
+    let mut expression =
+        MetadataExpression::source(text.to_owned(), kind).unwrap_or(MetadataExpression {
             source_text: String::new(),
-            source_dialect: "mysql".into(),
+            source_dialect: if kind == DataSourceKind::Mariadb {
+                "mariadb".into()
+            } else {
+                "mysql".into()
+            },
             pg_text: None,
             translation_status: TranslationStatus::Unsupported,
         });
@@ -382,6 +386,7 @@ struct PgCapabilities {
     relallvisible: bool,
     stats_inherited: bool,
     collation: bool,
+    temp_filter: &'static str,
 }
 impl PgCapabilities {
     fn from_version(version: u32) -> Self {
@@ -393,6 +398,13 @@ impl PgCapabilities {
             relallvisible: version >= 90200,
             stats_inherited: version >= 100000,
             collation: version >= 90100,
+            temp_filter: if version >= 90100 {
+                "c.relpersistence <> 't'"
+            } else if version >= 80400 {
+                "NOT c.relistemp"
+            } else {
+                "n.nspname NOT LIKE 'pg_temp%'"
+            },
         }
     }
 }
@@ -440,53 +452,54 @@ fn pg_queries(caps: PgCapabilities, condition: &str) -> Vec<(&'static str, Strin
     } else {
         ("NULL::text", "")
     };
+    let temp_filter = caps.temp_filter;
     vec![
         (
             "storage",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('main_bytes',pg_relation_size(c.oid,'main'),'fsm_bytes',pg_relation_size(c.oid,'fsm'),'vm_bytes',pg_relation_size(c.oid,'vm'),'init_bytes',pg_relation_size(c.oid,'init'),'table_bytes',pg_table_size(c.oid),'indexes_bytes',pg_indexes_size(c.oid),'total_bytes',pg_total_relation_size(c.oid))::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND {condition} ORDER BY 1,2"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('main_bytes',pg_relation_size(c.oid,'main'),'fsm_bytes',pg_relation_size(c.oid,'fsm'),'vm_bytes',pg_relation_size(c.oid,'vm'),'init_bytes',pg_relation_size(c.oid,'init'),'table_bytes',pg_table_size(c.oid),'indexes_bytes',pg_indexes_size(c.oid),'total_bytes',pg_total_relation_size(c.oid))::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND {temp_filter} AND {condition} ORDER BY 1,2"
             ),
         ),
         (
             "activity",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('seq_scan',s.seq_scan,'seq_tup_read',s.seq_tup_read,'idx_scan',s.idx_scan,'idx_tup_fetch',s.idx_tup_fetch,'n_tup_ins',s.n_tup_ins,'n_tup_upd',s.n_tup_upd,'n_tup_del',s.n_tup_del,'n_tup_hot_upd',s.n_tup_hot_upd,'n_live_tup',s.n_live_tup,'n_dead_tup',s.n_dead_tup)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_stat_all_tables s ON s.relid=c.oid WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND {condition} ORDER BY 1,2"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('seq_scan',s.seq_scan,'seq_tup_read',s.seq_tup_read,'idx_scan',s.idx_scan,'idx_tup_fetch',s.idx_tup_fetch,'n_tup_ins',s.n_tup_ins,'n_tup_upd',s.n_tup_upd,'n_tup_del',s.n_tup_del,'n_tup_hot_upd',s.n_tup_hot_upd,'n_live_tup',s.n_live_tup,'n_dead_tup',s.n_dead_tup)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_stat_all_tables s ON s.relid=c.oid WHERE c.relkind IN ('r','v','m','f','p') AND {temp_filter} AND {condition} ORDER BY 1,2"
             ),
         ),
         (
             "statistics",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('estimated_rows',c.reltuples,'pages',c.relpages,'all_visible_pages',{all_visible})::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND {condition} ORDER BY 1,2"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('estimated_rows',c.reltuples,'pages',c.relpages,'all_visible_pages',{all_visible})::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND {temp_filter} AND {condition} ORDER BY 1,2"
             ),
         ),
         (
             "details",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('source_id',c.oid::text,'comment',dt.description,'dependencies',CASE WHEN c.relkind IN ('v','m') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite xr JOIN pg_catalog.pg_depend xd ON xd.classid='pg_catalog.pg_rewrite'::regclass AND xd.objid=xr.oid WHERE xr.ev_class=c.oid AND xd.refclassid<>'pg_catalog.pg_class'::regclass AND xd.deptype='n') THEN coalesce((SELECT json_agg(json_build_object('schema',dn.nspname,'table',dc.relname)) FROM (SELECT DISTINCT d.refobjid FROM pg_catalog.pg_rewrite rw JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_rewrite'::regclass AND d.objid=rw.oid AND d.refclassid='pg_catalog.pg_class'::regclass WHERE rw.ev_class=c.oid AND d.refobjid<>c.oid) deps JOIN pg_catalog.pg_class dc ON dc.oid=deps.refobjid JOIN pg_catalog.pg_namespace dn ON dn.oid=dc.relnamespace),'[]'::json) END,'_definition',CASE WHEN c.relkind IN ('v','m') THEN pg_get_viewdef(c.oid,false) END)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_catalog.pg_description dt ON dt.objoid=c.oid AND dt.classoid='pg_catalog.pg_class'::regclass AND dt.objsubid=0 WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND {condition} ORDER BY 1,2"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('source_id',c.oid::text,'comment',dt.description,'dependencies',CASE WHEN c.relkind IN ('v','m') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite xr JOIN pg_catalog.pg_depend xd ON xd.classid='pg_catalog.pg_rewrite'::regclass AND xd.objid=xr.oid WHERE xr.ev_class=c.oid AND xd.refclassid<>'pg_catalog.pg_class'::regclass AND xd.deptype='n') THEN coalesce((SELECT json_agg(json_build_object('schema',dn.nspname,'table',dc.relname)) FROM (SELECT DISTINCT d.refobjid FROM pg_catalog.pg_rewrite rw JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_rewrite'::regclass AND d.objid=rw.oid AND d.refclassid='pg_catalog.pg_class'::regclass WHERE rw.ev_class=c.oid AND d.refobjid<>c.oid) deps JOIN pg_catalog.pg_class dc ON dc.oid=deps.refobjid JOIN pg_catalog.pg_namespace dn ON dn.oid=dc.relnamespace),'[]'::json) END,'_definition',CASE WHEN c.relkind IN ('v','m') THEN pg_get_viewdef(c.oid,false) END)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_catalog.pg_description dt ON dt.objoid=c.oid AND dt.classoid='pg_catalog.pg_class'::regclass AND dt.objsubid=0 WHERE c.relkind IN ('r','v','m','f','p') AND {temp_filter} AND {condition} ORDER BY 1,2"
             ),
         ),
         (
             "column_statistics",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('name',a.attname,'null_frac',s.null_frac,'avg_width',s.avg_width,'n_distinct',s.n_distinct)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_stats s ON s.schemaname=n.nspname AND s.tablename=c.relname AND s.attname=a.attname{inherited_filter} WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND a.attnum>0 AND NOT a.attisdropped AND {condition} ORDER BY 1,2,a.attnum"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('name',a.attname,'null_frac',s.null_frac,'avg_width',s.avg_width,'n_distinct',s.n_distinct)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_stats s ON s.schemaname=n.nspname AND s.tablename=c.relname AND s.attname=a.attname{inherited_filter} WHERE c.relkind IN ('r','v','m','f','p') AND {temp_filter} AND a.attnum>0 AND NOT a.attisdropped AND {condition} ORDER BY 1,2,a.attnum"
             ),
         ),
         (
             "column_properties",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('name',a.attname,'_definition_safe',NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend xd WHERE xd.classid='pg_catalog.pg_attrdef'::regclass AND xd.objid=d.oid AND xd.deptype='n' AND NOT (xd.refclassid='pg_catalog.pg_class'::regclass AND xd.refobjid=c.oid)),'source_id',a.attnum::text,'identity',{identity},'_default',{default},'_generated',{generated},'comment',dc.description)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum LEFT JOIN pg_catalog.pg_description dc ON dc.objoid=c.oid AND dc.classoid='pg_catalog.pg_class'::regclass AND dc.objsubid=a.attnum WHERE c.relkind IN ('r','v','m','f','p') AND c.relpersistence <> 't' AND a.attnum>0 AND NOT a.attisdropped AND {condition} ORDER BY 1,2,a.attnum"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('name',a.attname,'_definition_safe',NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend xd WHERE xd.classid='pg_catalog.pg_attrdef'::regclass AND xd.objid=d.oid AND xd.deptype='n' AND NOT (xd.refclassid='pg_catalog.pg_class'::regclass AND xd.refobjid=c.oid)),'source_id',a.attnum::text,'identity',{identity},'_default',{default},'_generated',{generated},'comment',dc.description)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum LEFT JOIN pg_catalog.pg_description dc ON dc.objoid=c.oid AND dc.classoid='pg_catalog.pg_class'::regclass AND dc.objsubid=a.attnum WHERE c.relkind IN ('r','v','m','f','p') AND {temp_filter} AND a.attnum>0 AND NOT a.attisdropped AND {condition} ORDER BY 1,2,a.attnum"
             ),
         ),
         (
             "constraints",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('_definition_safe',NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid='pg_constraint'::regclass AND xd.objid=x.oid AND xd.deptype='n' AND NOT (xd.refclassid='pg_class'::regclass AND xd.refobjid IN (c.oid,x.confrelid))),'source_id',x.oid::text,'name',x.conname,'kind',x.contype::text,'backing_index',ic.relname,'deferrable',x.condeferrable,'initially_deferred',x.condeferred,'validated',x.convalidated,'enforced',true,'_definition',pg_get_constraintdef(x.oid,false),'position',k.ord,'column',a.attname,'referenced_schema',rn.nspname,'referenced_table',rc.relname,'referenced_column',ra.attname,'on_update',x.confupdtype::text,'on_delete',x.confdeltype::text,'match_type',x.confmatchtype::text)::text FROM pg_constraint x JOIN pg_class c ON c.oid=x.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_class ic ON ic.oid=x.conindid LEFT JOIN LATERAL unnest(x.conkey) WITH ORDINALITY k(num,ord) ON true LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num LEFT JOIN LATERAL unnest(x.confkey) WITH ORDINALITY rk(num,ord) ON rk.ord=k.ord LEFT JOIN pg_class rc ON rc.oid=x.confrelid LEFT JOIN pg_namespace rn ON rn.oid=rc.relnamespace LEFT JOIN pg_attribute ra ON ra.attrelid=rc.oid AND ra.attnum=rk.num WHERE x.contype IN ('p','u','f','c') AND c.relpersistence <> 't' AND {condition} ORDER BY 1,2,x.conname,k.ord"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('_definition_safe',NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid='pg_constraint'::regclass AND xd.objid=x.oid AND xd.deptype='n' AND NOT (xd.refclassid='pg_class'::regclass AND xd.refobjid IN (c.oid,x.confrelid))),'source_id',x.oid::text,'name',x.conname,'kind',x.contype::text,'backing_index',ic.relname,'deferrable',x.condeferrable,'initially_deferred',x.condeferred,'validated',x.convalidated,'enforced',true,'_definition',pg_get_constraintdef(x.oid,false),'position',k.ord,'column',a.attname,'referenced_schema',rn.nspname,'referenced_table',rc.relname,'referenced_column',ra.attname,'on_update',x.confupdtype::text,'on_delete',x.confdeltype::text,'match_type',x.confmatchtype::text)::text FROM pg_constraint x JOIN pg_class c ON c.oid=x.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_class ic ON ic.oid=x.conindid LEFT JOIN LATERAL unnest(x.conkey) WITH ORDINALITY k(num,ord) ON true LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num LEFT JOIN LATERAL unnest(x.confkey) WITH ORDINALITY rk(num,ord) ON rk.ord=k.ord LEFT JOIN pg_class rc ON rc.oid=x.confrelid LEFT JOIN pg_namespace rn ON rn.oid=rc.relnamespace LEFT JOIN pg_attribute ra ON ra.attrelid=rc.oid AND ra.attnum=rk.num WHERE x.contype IN ('p','u','f','c') AND {temp_filter} AND {condition} ORDER BY 1,2,x.conname,k.ord"
             ),
         ),
         (
             "indexes",
             format!(
-                "SELECT n.nspname::text,c.relname::text,json_build_object('_definition_safe',NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid='pg_class'::regclass AND xd.objid=i.indexrelid AND xd.deptype='n' AND NOT (xd.refclassid='pg_class'::regclass AND xd.refobjid=c.oid)),'source_id',i.indexrelid::text,'storage',json_build_object('main_bytes',pg_relation_size(ic.oid,'main'),'fsm_bytes',pg_relation_size(ic.oid,'fsm'),'vm_bytes',pg_relation_size(ic.oid,'vm'),'init_bytes',pg_relation_size(ic.oid,'init'),'table_bytes',pg_table_size(ic.oid),'indexes_bytes',pg_indexes_size(ic.oid),'total_bytes',pg_total_relation_size(ic.oid)),'activity',json_build_object('idx_scan',st.idx_scan,'idx_tup_read',st.idx_tup_read,'idx_tup_fetch',st.idx_tup_fetch),'name',ic.relname,'method',am.amname,'unique',i.indisunique,'primary',i.indisprimary,'valid',i.indisvalid,'enabled',i.indisready,'nulls_not_distinct',{nulls},'_definition',pg_get_indexdef(i.indexrelid),'_predicate',pg_get_expr(i.indpred,i.indrelid),'position',k.ord,'included',k.ord>{keys},'column',a.attname,'_expression',pg_get_indexdef(i.indexrelid,k.ord::int,true),'descending',CASE WHEN am.amname='btree' THEN (coalesce(opt.value,0)&1)<>0 END,'nulls_first',CASE WHEN am.amname='btree' THEN (coalesce(opt.value,0)&2)<>0 END,'collation',{collation_col},'operator_class',opc.opcname)::text FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_class ic ON ic.oid=i.indexrelid LEFT JOIN pg_stat_all_indexes st ON st.indexrelid=ic.oid JOIN pg_am am ON am.oid=ic.relam JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(num,ord) ON true LEFT JOIN LATERAL unnest(i.indoption) WITH ORDINALITY opt(value,ord) ON opt.ord=k.ord{collation_join} LEFT JOIN LATERAL unnest(i.indclass) WITH ORDINALITY op(value,ord) ON op.ord=k.ord LEFT JOIN pg_opclass opc ON opc.oid=op.value LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num WHERE c.relpersistence <> 't' AND {condition} ORDER BY 1,2,ic.relname,k.ord"
+                "SELECT n.nspname::text,c.relname::text,json_build_object('_definition_safe',NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid='pg_class'::regclass AND xd.objid=i.indexrelid AND xd.deptype='n' AND NOT (xd.refclassid='pg_class'::regclass AND xd.refobjid=c.oid)),'source_id',i.indexrelid::text,'storage',json_build_object('main_bytes',pg_relation_size(ic.oid,'main'),'fsm_bytes',pg_relation_size(ic.oid,'fsm'),'vm_bytes',pg_relation_size(ic.oid,'vm'),'init_bytes',pg_relation_size(ic.oid,'init'),'table_bytes',pg_table_size(ic.oid),'indexes_bytes',pg_indexes_size(ic.oid),'total_bytes',pg_total_relation_size(ic.oid)),'activity',json_build_object('idx_scan',st.idx_scan,'idx_tup_read',st.idx_tup_read,'idx_tup_fetch',st.idx_tup_fetch),'name',ic.relname,'method',am.amname,'unique',i.indisunique,'primary',i.indisprimary,'valid',i.indisvalid,'enabled',i.indisready,'nulls_not_distinct',{nulls},'_definition',pg_get_indexdef(i.indexrelid),'_predicate',pg_get_expr(i.indpred,i.indrelid),'position',k.ord,'included',k.ord>{keys},'column',a.attname,'_expression',pg_get_indexdef(i.indexrelid,k.ord::int,true),'descending',CASE WHEN am.amname='btree' THEN (coalesce(opt.value,0)&1)<>0 END,'nulls_first',CASE WHEN am.amname='btree' THEN (coalesce(opt.value,0)&2)<>0 END,'collation',{collation_col},'operator_class',opc.opcname)::text FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_class ic ON ic.oid=i.indexrelid LEFT JOIN pg_stat_all_indexes st ON st.indexrelid=ic.oid JOIN pg_am am ON am.oid=ic.relam JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(num,ord) ON true LEFT JOIN LATERAL unnest(i.indoption) WITH ORDINALITY opt(value,ord) ON opt.ord=k.ord{collation_join} LEFT JOIN LATERAL unnest(i.indclass) WITH ORDINALITY op(value,ord) ON op.ord=k.ord LEFT JOIN pg_opclass opc ON opc.oid=op.value LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num WHERE {temp_filter} AND {condition} ORDER BY 1,2,ic.relname,k.ord"
             ),
         ),
     ]
@@ -620,7 +633,7 @@ pub(super) fn capture(
             .parse()
             .map_err(|_| EngineError::new("55000", "invalid PostgreSQL capability version"))?;
         let mut caps = PgCapabilities::from_version(ver_num);
-        let pg_probe_sql = "SELECT c.relname::text, a.attname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'pg_catalog' AND NOT a.attisdropped AND ((c.relname = 'pg_attribute' AND a.attname IN ('attidentity', 'attgenerated')) OR (c.relname = 'pg_index' AND a.attname IN ('indnkeyatts', 'indnullsnotdistinct')))";
+        let pg_probe_sql = "SELECT c.relname::text, a.attname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'pg_catalog' AND NOT a.attisdropped AND ((c.relname = 'pg_attribute' AND a.attname IN ('attidentity', 'attgenerated')) OR (c.relname = 'pg_index' AND a.attname IN ('indnkeyatts', 'indnullsnotdistinct')) OR (c.relname = 'pg_class' AND a.attname IN ('relpersistence', 'relistemp')))";
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT * FROM {}_query({}, {})",
@@ -634,6 +647,8 @@ pub(super) fn capture(
         caps.attgenerated = false;
         caps.indnkeyatts = false;
         caps.indnullsnotdistinct = false;
+        let mut has_relpersistence = false;
+        let mut has_relistemp = false;
         while let Some(row) = r.next().map_err(engine_error)? {
             let rel = crate::error::metadata_text(row, 0)?;
             let att = crate::error::metadata_text(row, 1)?;
@@ -642,9 +657,18 @@ pub(super) fn capture(
                 ("pg_attribute", "attgenerated") => caps.attgenerated = true,
                 ("pg_index", "indnkeyatts") => caps.indnkeyatts = true,
                 ("pg_index", "indnullsnotdistinct") => caps.indnullsnotdistinct = true,
+                ("pg_class", "relpersistence") => has_relpersistence = true,
+                ("pg_class", "relistemp") => has_relistemp = true,
                 _ => {}
             }
         }
+        caps.temp_filter = if has_relpersistence {
+            "c.relpersistence <> 't'"
+        } else if has_relistemp {
+            "NOT c.relistemp"
+        } else {
+            "n.nspname NOT LIKE 'pg_temp%'"
+        };
         pg_queries(
             caps,
             &format!(
@@ -1285,7 +1309,7 @@ fn capture_extended_odbc(
                                 name: r[3].clone(),
                                 method: normalize_btree_method(&r[4]),
                                 unique: Some(r[5].eq_ignore_ascii_case("UNIQUE")),
-                                primary: Some(is_pk),
+                                primary: ok_cons.then_some(is_pk),
                                 valid: Some(r[6].eq_ignore_ascii_case("VALID")),
                                 enabled: Some(r[7].eq_ignore_ascii_case("VISIBLE")),
                                 ..MetadataIndex::default()
@@ -1697,7 +1721,12 @@ fn capture_extended_odbc(
         obj.metadata.status.insert(
             "indexes".into(),
             if ok_idxs {
-                partial_status("odbc_relational_metadata", true)
+                let mut st = partial_status("odbc_relational_metadata", true);
+                if source.kind == DataSourceKind::Oracle && !ok_cons {
+                    st.error_code = Some("INDEX_PRIMARY_UNAVAILABLE".into());
+                    st.unsupported_fields.push("primary".into());
+                }
+                st
             } else {
                 partial_status("indexes_unavailable", false)
             },
@@ -2201,7 +2230,7 @@ mod tests {
         assert!(!col_stats.contains("s.inherited"));
         assert!(!idxs.contains("pg_collation"));
         for (_, sql) in &gp {
-            assert!(sql.contains("c.relpersistence <> 't'"), "{sql}");
+            assert!(sql.contains("n.nspname NOT LIKE 'pg_temp%'"), "{sql}");
         }
 
         let gp6 = pg_queries(PgCapabilities::from_version(90426), "true");
@@ -2215,6 +2244,13 @@ mod tests {
         assert!(gp6_stats.contains("c.relallvisible"));
         assert!(!gp6_col_stats.contains("s.inherited"));
         assert!(gp6_idxs.contains("pg_collation"));
+        for (_, sql) in &gp6 {
+            assert!(sql.contains("c.relpersistence <> 't'"), "{sql}");
+        }
+        let pg84 = pg_queries(PgCapabilities::from_version(80400), "true");
+        for (_, sql) in &pg84 {
+            assert!(sql.contains("NOT c.relistemp"), "{sql}");
+        }
 
         // Multi-row capability flags can disable features even when version >= 120000 (e.g. KingbaseES).
         let kb = pg_queries(
@@ -2226,6 +2262,7 @@ mod tests {
                 relallvisible: true,
                 stats_inherited: true,
                 collation: true,
+                temp_filter: "c.relpersistence <> 't'",
             },
             "true",
         );

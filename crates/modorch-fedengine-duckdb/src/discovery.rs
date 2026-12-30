@@ -165,7 +165,7 @@ pub(super) fn discover(
                         query("SELECT TOP 1025 name FROM sys.schemas ORDER BY name")
                     } else {
                         query(
-                            "SELECT DISTINCT TOP 1025 TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES ORDER BY TABLE_SCHEMA",
+                            "SELECT TOP 1025 SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY SCHEMA_NAME",
                         )
                     }
                 } else if connection.kind == DataSourceKind::Oracle {
@@ -173,10 +173,26 @@ pub(super) fn discover(
                         "SELECT username FROM (SELECT username FROM all_users ORDER BY username) WHERE ROWNUM <= 1025",
                     )
                 } else if connection.kind.is_odbc_catalog_family() {
-                    format!(
-                        "SELECT DISTINCT table_schema FROM odbc_catalog_metadata({}) ORDER BY table_schema LIMIT 1025",
-                        quote_literal(alias)
-                    )
+                    let probe = match connection.kind {
+                        DataSourceKind::Dameng => {
+                            "SELECT NAME AS schema_name FROM SYS.SYSOBJECTS WHERE TYPE$ = 'SCH' ORDER BY NAME"
+                        }
+                        DataSourceKind::Db2 => {
+                            "SELECT SCHEMANAME AS schema_name FROM SYSCAT.SCHEMATA ORDER BY SCHEMANAME FETCH FIRST 1025 ROWS ONLY"
+                        }
+                        DataSourceKind::Hana => {
+                            "SELECT SCHEMA_NAME AS schema_name FROM SYS.SCHEMAS ORDER BY SCHEMA_NAME LIMIT 1025"
+                        }
+                        _ => "",
+                    };
+                    if !probe.is_empty() {
+                        query(probe)
+                    } else {
+                        format!(
+                            "SELECT DISTINCT table_schema FROM odbc_catalog_metadata({}) ORDER BY table_schema LIMIT 1025",
+                            quote_literal(alias)
+                        )
+                    }
                 } else {
                     query("SELECT DATABASE() AS schema_name")
                 };

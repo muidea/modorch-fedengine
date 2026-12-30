@@ -3,7 +3,7 @@ use futures::{Sink, SinkExt};
 use modorch::prelude::async_trait;
 use modorch_fedengine_core::EngineError;
 use modorch_fedengine_ddl::Analyzer;
-use modorch_fedengine_pg_compat::{encode_row_in_timezone, fields, pg_error};
+use modorch_fedengine_pg_compat::{encode_row_in_timezone, fields, pg_error, pg_error_at_stage};
 use pgwire::{
     api::{portal::Format, query::SimpleQueryHandler, results::Response, store::PortalStore, *},
     error::{PgWireError, PgWireResult},
@@ -64,7 +64,7 @@ impl SimpleQueryHandler for Backend {
                             &Format::UnifiedText,
                             &cursor.timezone,
                         )
-                        .map_err(pg_error)?,
+                        .map_err(|e| pg_error_at_stage("result_decode", e))?,
                     ),
                     self.config.pgwire.output_timeout_ms,
                 )

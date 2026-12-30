@@ -28,9 +28,57 @@ pub fn array_element_type(oid: u32) -> Option<PgType> {
         1270 => PgType::Timetz,
         1187 => PgType::Interval,
         1231 => PgType::Numeric,
+        1561 => PgType::Catalog(1560),
         2951 => PgType::Uuid,
         _ => return None,
     })
+}
+fn wire_array_element_oid(oid: u32) -> Option<u32> {
+    match oid {
+        1014 => Some(1042),
+        1015 => Some(1043),
+        1561 => Some(1560),
+        _ => array_element_type(oid).map(|t| t.oid()),
+    }
+}
+fn encode_pg_binary_bit(s: &str) -> Result<Vec<u8>> {
+    if !s.bytes().all(|b| b == b'0' || b == b'1') {
+        return Err(invalid());
+    }
+    let bit_len = u32::try_from(s.len()).map_err(|_| invalid())?;
+    let byte_len = s.len().div_ceil(8);
+    let mut out = Vec::with_capacity(4 + byte_len);
+    out.extend_from_slice(&bit_len.to_be_bytes());
+    out.resize(4 + byte_len, 0);
+    for (idx, b) in s.bytes().enumerate() {
+        if b == b'1' {
+            out[4 + idx / 8] |= 1 << (7 - (idx % 8));
+        }
+    }
+    Ok(out)
+}
+fn decode_pg_binary_bit(b: &[u8]) -> Result<String> {
+    if b.len() < 4 {
+        return Err(invalid());
+    }
+    let bit_len = u32::from_be_bytes(b[..4].try_into().unwrap()) as usize;
+    let byte_len = bit_len.div_ceil(8);
+    if b.len() != 4 + byte_len {
+        return Err(invalid());
+    }
+    let rem = bit_len % 8;
+    if rem != 0 && byte_len > 0 {
+        let mask = (1u8 << (8 - rem)) - 1;
+        if b[4 + byte_len - 1] & mask != 0 {
+            return Err(invalid());
+        }
+    }
+    let mut out = String::with_capacity(bit_len);
+    for idx in 0..bit_len {
+        let set = (b[4 + idx / 8] & (1 << (7 - (idx % 8)))) != 0;
+        out.push(if set { '1' } else { '0' });
+    }
+    Ok(out)
 }
 fn element(oid: u32) -> Option<PgType> {
     array_element_type(oid)
@@ -45,6 +93,11 @@ fn oid_value(c: &Cell) -> Result<u32> {
     }
 }
 pub(super) fn binary(c: &Cell, oid: u32) -> Result<Vec<u8>> {
+    if oid == 1561 {
+        return Err(EngineError::unsupported(
+            "binary format is not supported for bit[]",
+        ));
+    }
     if let Some(t) = element(oid) {
         let Cell::Array {
             lower_bound,
@@ -66,7 +119,7 @@ pub(super) fn binary(c: &Cell, oid: u32) -> Result<Vec<u8>> {
         };
         b.put_i32(ndim);
         b.put_i32(i32::from(values.iter().any(|v| matches!(v, Cell::Null))));
-        b.put_u32(t.oid());
+        b.put_u32(wire_array_element_oid(oid).unwrap_or_else(|| t.oid()));
         if ndim == 1 {
             b.put_i32(i32::try_from(values.len()).map_err(|_| invalid())?);
             b.put_i32(if matches!(oid, 22 | 30) {
@@ -106,6 +159,12 @@ pub(super) fn binary(c: &Cell, oid: u32) -> Result<Vec<u8>> {
                 return Err(invalid());
             };
             v.as_bytes().to_vec()
+        }
+        1560 | 1562 => {
+            let Cell::Text(v) = c else {
+                return Err(invalid());
+            };
+            encode_pg_binary_bit(v)?
         }
         _ => {
             return Err(EngineError::unsupported(
@@ -179,6 +238,22 @@ pub(super) fn decode_in_timezone(
     is_binary: bool,
     tz: &SessionTimeZone,
 ) -> Result<Cell> {
+    if oid == 1561 && is_binary {
+        return Err(EngineError::unsupported(
+            "binary format is not supported for bit[]",
+        ));
+    }
+    if matches!(oid, 1560 | 1562) {
+        return if is_binary {
+            Ok(Cell::Text(decode_pg_binary_bit(b)?))
+        } else {
+            let s = std::str::from_utf8(b).map_err(|_| invalid())?;
+            if !s.bytes().all(|ch| ch == b'0' || ch == b'1') {
+                return Err(invalid());
+            }
+            Ok(Cell::Text(s.into()))
+        };
+    }
     if let Some(t) = element(oid) {
         if !is_binary {
             return array_text(std::str::from_utf8(b).map_err(|_| invalid())?, oid, t, tz);
@@ -195,7 +270,8 @@ pub(super) fn decode_in_timezone(
         let ndim = read(&mut input)?;
         let nulls = read(&mut input)?;
         let elem = read(&mut input)? as u32;
-        if !matches!(nulls, 0 | 1) || elem != t.oid() {
+        let expected_elem = wire_array_element_oid(oid).unwrap_or_else(|| t.oid());
+        if !matches!(nulls, 0 | 1) || elem != expected_elem {
             return Err(invalid());
         }
         if ndim == 0 {
@@ -436,5 +512,59 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn bpchar_varchar_and_bit_codecs_follow_pg_wire_rules() {
+        // bpchar[] (1014) uses wire element OID 1042; varchar[] (1015) uses 1043.
+        for (arr_oid, elem_oid) in [(1014u32, 1042u32), (1015u32, 1043u32)] {
+            let val = Cell::Array {
+                lower_bound: 1,
+                values: vec![Cell::Text("ab".into()), Cell::Null, Cell::Text("cd".into())],
+            };
+            let wire = binary(&val, arr_oid).unwrap();
+            let got_elem = u32::from_be_bytes(wire[8..12].try_into().unwrap());
+            assert_eq!(got_elem, elem_oid, "array {arr_oid} header element OID");
+            let decoded = decode(&wire, arr_oid, true).unwrap();
+            assert_eq!(
+                text(&decoded, PgType::Catalog(arr_oid)).unwrap(),
+                text(&val, PgType::Catalog(arr_oid)).unwrap()
+            );
+            let mut wrong_elem = wire.clone();
+            wrong_elem[8..12].copy_from_slice(&25u32.to_be_bytes());
+            assert!(decode(&wrong_elem, arr_oid, true).is_err());
+        }
+
+        // BIT (1560) and VARBIT (1562) text & binary round-trip.
+        for oid in [1560u32, 1562u32] {
+            for bits in ["", "0", "1", "0101", "10110011", "101100111"] {
+                let c = decode(bits.as_bytes(), oid, false).unwrap();
+                let wire = binary(&c, oid).unwrap();
+                let round = decode(&wire, oid, true).unwrap();
+                assert!(
+                    matches!(round, Cell::Text(ref s) if s == bits),
+                    "{oid}/{bits}"
+                );
+            }
+            assert!(decode(b"01x0", oid, false).is_err());
+            assert!(binary(&Cell::Text("01a".into()), oid).is_err());
+            // Non-zero trailing padding bit must be rejected.
+            let mut bad_pad = vec![0, 0, 0, 4, 0b0101_0001];
+            assert_eq!(decode(&bad_pad, oid, true).unwrap_err().sqlstate, "22P02");
+            bad_pad[4] = 0b0101_0000;
+            assert!(matches!(
+                decode(&bad_pad, oid, true).unwrap(),
+                Cell::Text(ref s) if s == "0101"
+            ));
+        }
+
+        // BIT[] (1561) supports text and rejects binary with 0A000.
+        let bit_arr = decode(br#"{"0101",NULL,"10"}"#, 1561, false).unwrap();
+        assert_eq!(
+            text(&bit_arr, PgType::Catalog(1561)).unwrap().as_deref(),
+            Some("{\"0101\",NULL,\"10\"}")
+        );
+        assert_eq!(binary(&bit_arr, 1561).unwrap_err().sqlstate, "0A000");
+        assert_eq!(decode(&[0; 12], 1561, true).unwrap_err().sqlstate, "0A000");
     }
 }

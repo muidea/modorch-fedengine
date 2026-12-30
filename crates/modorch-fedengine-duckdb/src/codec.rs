@@ -99,6 +99,7 @@ pub(super) fn type_name(t: &str) -> Result<PgType> {
             "INTERVAL" => 1187,
             "UUID" => 2951,
             "JSON" => 199,
+            "BIT" | "BIT VARYING" | "VARBIT" => 1561,
             v if is_point_struct_type(v) => 1017,
             v if v.starts_with("DECIMAL")
                 || v.starts_with("MYSQL_DECIMAL(")
@@ -136,6 +137,8 @@ pub(super) fn type_name(t: &str) -> Result<PgType> {
         "INTERVAL" => PgType::Interval,
         "UUID" => PgType::Uuid,
         "JSON" => PgType::Json,
+        "BIT" => PgType::Catalog(1560),
+        "BIT VARYING" | "VARBIT" => PgType::Catalog(1562),
         v if is_point_struct_type(v) => PgType::Point,
         v if v.starts_with("DECIMAL")
             || v.starts_with("MYSQL_DECIMAL(")
@@ -417,6 +420,37 @@ fn uuid_text(v: &[u8; 16]) -> String {
     )
 }
 
+fn decode_duckdb_bit_bytes(bytes: &[u8]) -> Result<String> {
+    let (&pad, data) = bytes
+        .split_first()
+        .ok_or_else(|| EngineError::new("22P02", "invalid DuckDB bitstring payload"))?;
+    let pad = usize::from(pad);
+    if data.is_empty() {
+        return if pad == 0 {
+            Ok(String::new())
+        } else {
+            Err(EngineError::new(
+                "22P02",
+                "invalid DuckDB bitstring padding",
+            ))
+        };
+    }
+    if pad >= 8 {
+        return Err(EngineError::new(
+            "22P02",
+            "invalid DuckDB bitstring padding",
+        ));
+    }
+    let total_bits = data.len() * 8 - pad;
+    let mut out = String::with_capacity(total_bits);
+    for bit_idx in pad..(data.len() * 8) {
+        let byte = data[bit_idx / 8];
+        let bit = (byte >> (7 - (bit_idx % 8))) & 1;
+        out.push(if bit == 1 { '1' } else { '0' });
+    }
+    Ok(out)
+}
+
 /// Normalize physical Arrow values to the proven PostgreSQL result type, checking narrowing.
 pub(super) fn coerce(c: Cell, t: PgType) -> Result<Cell> {
     if matches!(c, Cell::Null) {
@@ -440,6 +474,9 @@ pub(super) fn coerce(c: Cell, t: PgType) -> Result<Cell> {
         (PgType::Int8, Some(n), _) => Cell::I64(n),
         (PgType::Catalog(24 | 26 | 28 | 29 | 2205 | 2206), Some(n), _) => {
             Cell::Oid(n.try_into().map_err(|_| range())?)
+        }
+        (PgType::Catalog(1560 | 1562), _, Cell::Bytes(b)) => {
+            Cell::Text(decode_duckdb_bit_bytes(&b)?)
         }
         (PgType::Numeric, _, Cell::Text(v)) => Cell::Numeric(v),
         (PgType::Timetz, _, Cell::Text(v)) => modorch_fedengine_pg_compat::decode_parameter(
@@ -507,5 +544,77 @@ mod tests {
             ),
             "got {coerced:?}"
         );
+    }
+
+    #[test]
+    fn duckdb_bit_arrow_representation() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut d_stmt = conn
+            .prepare("DESCRIBE SELECT '0101'::BIT AS b1, '101100111'::BIT AS b2, ['01'::BIT, '101'::BIT] AS ba")
+            .unwrap();
+        let mut d_rows = d_stmt.query([]).unwrap();
+        let r0 = d_rows.next().unwrap().unwrap();
+        let t0: String = r0.get(1).unwrap();
+        let r1 = d_rows.next().unwrap().unwrap();
+        let t1: String = r1.get(1).unwrap();
+        let r2 = d_rows.next().unwrap().unwrap();
+        let t2: String = r2.get(1).unwrap();
+        assert_eq!(type_name(&t0).unwrap(), PgType::Catalog(1560), "{t0}");
+        assert_eq!(type_name(&t1).unwrap(), PgType::Catalog(1560), "{t1}");
+        assert_eq!(type_name(&t2).unwrap(), PgType::Catalog(1561), "{t2}");
+
+        let mut stmt = conn
+            .prepare("SELECT '0101'::BIT, '101100111'::BIT, ['01'::BIT, '101'::BIT], ''::BIT, CAST('0101' AS \"bit\")")
+            .unwrap();
+        let mut stream = stmt.stream_arrow([]).unwrap();
+        let batch = stream.next().unwrap().unwrap();
+        let c0 = coerce(
+            cell(batch.column(0).as_ref(), 0).unwrap(),
+            PgType::Catalog(1560),
+        )
+        .unwrap();
+        let c1 = coerce(
+            cell(batch.column(1).as_ref(), 0).unwrap(),
+            PgType::Catalog(1560),
+        )
+        .unwrap();
+        let c2 = coerce(
+            cell(batch.column(2).as_ref(), 0).unwrap(),
+            PgType::Catalog(1561),
+        )
+        .unwrap();
+        let c3 = coerce(
+            cell(batch.column(3).as_ref(), 0).unwrap(),
+            PgType::Catalog(1560),
+        )
+        .unwrap();
+        let c4 = coerce(
+            cell(batch.column(4).as_ref(), 0).unwrap(),
+            PgType::Catalog(1560),
+        )
+        .unwrap();
+        drop(stream);
+        drop(stmt);
+        assert!(matches!(c0, Cell::Text(ref s) if s == "0101"), "c0={c0:?}");
+        assert!(
+            matches!(c1, Cell::Text(ref s) if s == "101100111"),
+            "c1={c1:?}"
+        );
+        assert!(
+            matches!(
+                c2,
+                Cell::Array { ref values, .. }
+                    if matches!(values.as_slice(), [Cell::Text(a), Cell::Text(b)] if a == "01" && b == "101")
+            ),
+            "c2={c2:?}"
+        );
+        let expected_empty: String = conn
+            .query_row("SELECT ''::BIT::VARCHAR", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            matches!(c3, Cell::Text(ref s) if s == &expected_empty),
+            "c3={c3:?} expected={expected_empty:?}"
+        );
+        assert!(matches!(c4, Cell::Text(ref s) if s == "0101"), "c4={c4:?}");
     }
 }

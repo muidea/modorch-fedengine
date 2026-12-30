@@ -270,6 +270,9 @@ pub fn setting(session: &SessionContext, scope: &MetadataScope, name: &str) -> R
             return Err(EngineError::new(
                 "42704",
                 "unrecognized or unsupported configuration parameter",
+            )
+            .with_detail(
+                "code=UNDEFINED_OBJECT; stage=session_setting; origin=fedengine; error_kind=undefined_object",
             ));
         }
     }
@@ -369,6 +372,9 @@ fn set(session: &mut SessionContext, name: &str, values: &[Expr]) -> Result<()> 
             return Err(EngineError::new(
                 "42704",
                 "unrecognized or unsupported configuration parameter",
+            )
+            .with_detail(
+                "code=UNDEFINED_OBJECT; stage=session_setting; origin=fedengine; error_kind=undefined_object",
             ));
         }
     };

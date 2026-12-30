@@ -18,6 +18,7 @@ pub use parameters::{cast_parameters, compact_parameters, infer_parameter_types,
 pub use pushdown::{
     rewrite as rewrite_pushdown,
     rewrite_with_temporal_and_case_context as rewrite_pushdown_with_temporal_and_case_context,
+    rewrite_with_temporal_case_and_tz_context as rewrite_pushdown_with_temporal_case_and_tz_context,
     rewrite_with_temporal_context as rewrite_pushdown_with_temporal_context,
     rewrite_with_timezone as rewrite_pushdown_with_timezone,
 };

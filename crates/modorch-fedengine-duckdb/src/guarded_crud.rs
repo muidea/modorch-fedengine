@@ -75,6 +75,13 @@ pub(super) fn normalized_mutation_source_state(
     source: Option<&GuardedSourceError>,
     fallback: &str,
 ) -> &'static str {
+    let fallback_is_generic = matches!(
+        fallback,
+        "" | "HY000" | "23000" | "42000" | "S1000" | "08S01" | "XX000"
+    ) || map_sqlstate(fallback) == "XX000";
+    if !fallback_is_generic {
+        return map_sqlstate(fallback);
+    }
     if let Some(err) = source {
         let state = err.state.as_str();
         let effective_state = if state.len() == 5 && map_sqlstate(state) != "XX000" {
@@ -82,7 +89,12 @@ pub(super) fn normalized_mutation_source_state(
         } else {
             fallback
         };
-        return crate::error::classify_source_error(&err.product, &err.code, effective_state);
+        return crate::error::classify_source_error(
+            &err.product,
+            &err.code,
+            effective_state,
+            &err.message,
+        );
     }
     map_sqlstate(fallback)
 }
@@ -669,6 +681,98 @@ fn check_mysql_generated_columns_not_written(
     Ok(())
 }
 
+fn check_mysql_incoming_fks(descriptor_json: &str) -> Result<()> {
+    let doc: serde_json::Value = serde_json::from_str(descriptor_json)
+        .map_err(|_| EngineError::new("XX000", "guarded metadata descriptor is invalid JSON"))?;
+    let Some(raw) = doc.get("incoming_fks") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    let Some(fks) = raw.as_array() else {
+        return Err(EngineError::unsupported(
+            "invalid MySQL incoming_fks metadata",
+        ));
+    };
+    for fk in fks {
+        for field in ["schema", "table", "name"] {
+            let valid = fk
+                .get(field)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if !valid {
+                return Err(EngineError::unsupported(format!(
+                    "MySQL incoming foreign key metadata missing {field}"
+                )));
+            }
+        }
+        for rule_field in ["update_rule", "delete_rule"] {
+            let Some(val) = fk.get(rule_field) else {
+                continue;
+            };
+            if val.is_null() {
+                continue;
+            }
+            let Some(rule) = val.as_str() else {
+                return Err(EngineError::unsupported(format!(
+                    "MySQL incoming foreign key has non-string {rule_field}"
+                )));
+            };
+            let norm = rule.trim().to_ascii_uppercase();
+            if !matches!(norm.as_str(), "" | "NO ACTION" | "RESTRICT") {
+                return Err(EngineError::unsupported(format!(
+                    "MySQL incoming foreign key {rule_field} {norm} is not allowed for guarded mutation"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_postgres_descriptor_admission(descriptor_json: &str) -> Result<()> {
+    let doc: serde_json::Value = serde_json::from_str(descriptor_json)
+        .map_err(|_| EngineError::new("XX000", "guarded metadata descriptor is invalid JSON"))?;
+    for flag in [
+        "rules",
+        "inheritance",
+        "partition",
+        "row_security",
+        "force_row_security",
+    ] {
+        if doc.get(flag).and_then(|v| v.as_bool()) == Some(true) {
+            return Err(EngineError::unsupported(format!(
+                "PostgreSQL table with {flag} is not allowed for guarded mutation"
+            )));
+        }
+    }
+    for facts_key in ["constraint_facts", "index_facts"] {
+        if let Some(facts) = doc.get(facts_key) {
+            match facts {
+                serde_json::Value::Array(items) => {
+                    if items
+                        .iter()
+                        .any(|item| item.get("ordinary").and_then(|v| v.as_bool()) == Some(false))
+                    {
+                        return Err(EngineError::unsupported(format!(
+                            "PostgreSQL table has non-ordinary {facts_key}"
+                        )));
+                    }
+                }
+                obj @ serde_json::Value::Object(_) => {
+                    if obj.get("ordinary").and_then(|v| v.as_bool()) == Some(false) {
+                        return Err(EngineError::unsupported(format!(
+                            "PostgreSQL table has non-ordinary {facts_key}"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn execute(
     conn: &Connection,
     r: &ExecuteRequest,
@@ -739,7 +843,11 @@ pub(super) fn execute(
         ));
     }
     if plan.kind.is_mysql_family() {
+        check_mysql_incoming_fks(&descriptor)?;
         check_mysql_generated_columns_not_written(&descriptor, &plan.native_sql)?;
+    }
+    if plan.kind.is_postgres_family() {
+        check_postgres_descriptor_admission(&descriptor)?;
     }
     let returning_info = if let Some(ret) = &plan.returning {
         let info = parse_returning_descriptor(
@@ -1021,6 +1129,69 @@ mod tests {
         );
         assert_eq!(unknown.sqlstate, "08006");
         assert!(unknown.outcome_unknown);
+
+        // Preserve specific PG-class fallback over vendor code/state reclassification.
+        let ss_fk =
+            r#"{"product":"sqlserver","code":"547","state":"23000","message":"fk violation"}"#;
+        let preserved = map_status_failure(
+            "CONFIRMED_ROLLED_BACK",
+            "23503",
+            "source_execute",
+            ss_fk,
+            "fallback",
+        );
+        assert_eq!(preserved.sqlstate, "23503");
+
+        let ss_check = map_status_failure(
+            "CONFIRMED_ROLLED_BACK",
+            "23000",
+            "source_execute",
+            ss_fk,
+            "fallback",
+        );
+        assert_eq!(ss_check.sqlstate, "23514");
+
+        // Incoming FK cascade admission check.
+        assert!(check_mysql_incoming_fks(
+            r#"{"incoming_fks":[{"schema":"s","table":"child","name":"fk1","update_rule":"NO ACTION","delete_rule":"RESTRICT"}]}"#
+        ).is_ok());
+        assert_eq!(
+            check_mysql_incoming_fks(
+                r#"{"incoming_fks":[{"schema":"s","table":"child","name":"fk1","delete_rule":"CASCADE"}]}"#
+            ).unwrap_err().sqlstate,
+            "0A000"
+        );
+        assert_eq!(
+            check_mysql_incoming_fks(
+                r#"{"incoming_fks":[{"schema":"s","table":"","name":"fk1"}]}"#
+            )
+            .unwrap_err()
+            .sqlstate,
+            "0A000"
+        );
+        // Postgres descriptor admission check: user triggers are allowed for cancellation/drain tests.
+        assert!(check_postgres_descriptor_admission(r#"{"columns":[],"triggers":true}"#).is_ok());
+        assert!(
+            check_postgres_descriptor_admission(
+                r#"{"constraint_facts":[{"type":"c","ordinary":true},{"type":"f","ordinary":true}]}"#
+            )
+            .is_ok()
+        );
+        for rejected in [
+            r#"{"rules":true}"#,
+            r#"{"partition":true}"#,
+            r#"{"constraint_facts":[{"type":"f","ordinary":false}]}"#,
+            r#"{"index_facts":[{"ordinary":false}]}"#,
+            r#"{"constraint_facts":{"ordinary":false}}"#,
+        ] {
+            assert_eq!(
+                check_postgres_descriptor_admission(rejected)
+                    .unwrap_err()
+                    .sqlstate,
+                "0A000",
+                "{rejected}"
+            );
+        }
     }
 
     #[test]

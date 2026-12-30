@@ -4,7 +4,7 @@ use modorch::{ComponentRef, Destination, ExternalEventHub, TaskScheduler};
 use modorch::{FrameworkResult, prelude::async_trait};
 use modorch_fedengine_catalog::{CATALOG_TOPIC, CatalogReply, CatalogRequest};
 use modorch_fedengine_core::{Config, EngineError, PgwireConfig, Result, resolve_secret};
-use modorch_fedengine_pg_compat::pg_error;
+use modorch_fedengine_pg_compat::{pg_error, pg_error_at_stage};
 use pgwire::{
     api::{
         auth::{
@@ -77,7 +77,10 @@ impl AuthSource for Passwords {
             return Ok(password.clone());
         }
         if !self.config.management.enabled || user.is_empty() {
-            return Err(pg_error(EngineError::new("28P01", "authentication failed")));
+            return Err(pg_error_at_stage(
+                "auth",
+                EngineError::new("28P01", "authentication failed"),
+            ));
         }
         let timeout = std::time::Duration::from_millis(self.config.pgwire.startup_timeout_ms);
         let hub_payload = CatalogRequest::Headers;
@@ -95,10 +98,14 @@ impl AuthSource for Passwords {
                 hub_payload,
                 hub_options,
             )
-            .map_err(|_| pg_error(EngineError::new("28P01", "authentication failed")))?
+            .map_err(|_| {
+                pg_error_at_stage("auth", EngineError::new("28P01", "authentication failed"))
+            })?
             .wait(timeout)
             .await
-            .map_err(|_| pg_error(EngineError::new("28P01", "authentication failed")))?;
+            .map_err(|_| {
+                pg_error_at_stage("auth", EngineError::new("28P01", "authentication failed"))
+            })?;
         let principal = match reply.as_ref() {
             Ok(CatalogReply::Headers(heads)) => heads
                 .principals
@@ -107,7 +114,9 @@ impl AuthSource for Passwords {
                 .cloned(),
             _ => None,
         }
-        .ok_or_else(|| pg_error(EngineError::new("28P01", "authentication failed")))?;
+        .ok_or_else(|| {
+            pg_error_at_stage("auth", EngineError::new("28P01", "authentication failed"))
+        })?;
         let directory = self.config.management.credentials_directory.clone();
         self.tasks
             .spawn_blocking_io(move |_| {
@@ -121,10 +130,14 @@ impl AuthSource for Passwords {
                 let hash = gen_salted_password(&raw, &salt, 4096);
                 Ok(Password::new(Some(salt), hash))
             })
-            .map_err(|_| pg_error(EngineError::new("28P01", "authentication failed")))?
+            .map_err(|_| {
+                pg_error_at_stage("auth", EngineError::new("28P01", "authentication failed"))
+            })?
             .wait_finished()
             .await
-            .map_err(|_| pg_error(EngineError::new("28P01", "authentication failed")))
+            .map_err(|_| {
+                pg_error_at_stage("auth", EngineError::new("28P01", "authentication failed"))
+            })
     }
 }
 struct Parameters {
@@ -197,32 +210,44 @@ impl Authentication {
         match message {
             PgWireFrontendMessage::Startup(mut startup) => {
                 if self.tls_required && !client.is_secure() {
-                    return Err(pg_error(EngineError::new("28000", "TLS is required")));
+                    return Err(pg_error_at_stage(
+                        "auth",
+                        EngineError::new("28000", "TLS is required"),
+                    ));
                 }
                 if startup
                     .parameters
                     .get("client_encoding")
                     .is_some_and(|v| !["UTF8", "UTF-8"].contains(&v.to_uppercase().as_str()))
                 {
-                    return Err(pg_error(EngineError::unsupported(
-                        "only UTF8 client encoding is supported",
-                    )));
+                    return Err(pg_error_at_stage(
+                        "auth",
+                        EngineError::unsupported("only UTF8 client encoding is supported"),
+                    ));
                 }
                 if startup
                     .parameters
                     .get("options")
                     .is_some_and(|s| !s.is_empty())
                 {
-                    return Err(pg_error(EngineError::unsupported(
-                        "startup options are unsupported; use SET after connection",
-                    )));
+                    return Err(pg_error_at_stage(
+                        "auth",
+                        EngineError::unsupported(
+                            "startup options are unsupported; use SET after connection",
+                        ),
+                    ));
                 }
                 let principal = startup
                     .parameters
                     .get("user")
                     .filter(|s| !s.is_empty())
                     .cloned()
-                    .ok_or(PgWireError::UserNameRequired)?;
+                    .ok_or_else(|| {
+                        pg_error_at_stage(
+                            "auth",
+                            EngineError::new("28000", "user name is required"),
+                        )
+                    })?;
                 let database = startup
                     .parameters
                     .get("database")
@@ -236,7 +261,7 @@ impl Authentication {
                 {
                     Some(
                         modorch_fedengine_pg_compat::parse_session_timezone(raw_tz)
-                            .map_err(pg_error)?
+                            .map_err(|e| pg_error_at_stage("session_timezone", e))?
                             .display,
                     )
                 } else {
@@ -255,8 +280,17 @@ impl Authentication {
                     .await?;
             }
             PgWireFrontendMessage::PasswordMessageFamily(message) => {
-                if let AuthOutcome::Authenticated { final_message, .. } =
-                    self.driver.advance_authentication(client, message).await?
+                if let AuthOutcome::Authenticated { final_message, .. } = self
+                    .driver
+                    .advance_authentication(client, message)
+                    .await
+                    .map_err(|err| match err {
+                        PgWireError::InvalidPassword(_) => pg_error_at_stage(
+                            "auth",
+                            EngineError::new("28P01", "authentication failed"),
+                        ),
+                        other => other,
+                    })?
                 {
                     self.admit(client).await?;
                     self.driver
@@ -266,10 +300,10 @@ impl Authentication {
                 }
             }
             _ => {
-                return Err(pg_error(EngineError::new(
-                    "08P01",
-                    "unexpected message during authentication",
-                )));
+                return Err(pg_error_at_stage(
+                    "auth",
+                    EngineError::new("08P01", "unexpected message during authentication"),
+                ));
             }
         }
         Ok(())

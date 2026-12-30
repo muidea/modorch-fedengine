@@ -178,6 +178,16 @@ fn format_east_offset(hours: i32) -> String {
     }
 }
 
+fn unsupported_tz_err(msg: String) -> EngineError {
+    EngineError::unsupported(msg)
+        .with_detail("code=UNSUPPORTED_TIME_ZONE; stage=session_timezone; origin=fedengine; error_kind=unsupported")
+}
+
+fn invalid_tz_config_err(msg: String) -> EngineError {
+    EngineError::config(msg)
+        .with_detail("code=INVALID_TIME_ZONE; stage=session_timezone; origin=fedengine; error_kind=invalid_input")
+}
+
 fn fixed_hour_session_time_zone(
     east_seconds: i32,
     display_override: Option<String>,
@@ -200,13 +210,13 @@ fn fixed_hour_session_time_zone(
         .clone()
         .unwrap_or_else(|| format_signed_duration_offset(east_seconds));
     if east_seconds % 3600 != 0 {
-        return Err(EngineError::unsupported(format!(
+        return Err(unsupported_tz_err(format!(
             "fixed sub-hour timezone offset {label:?} is not supported by DuckDB ICU; use an IANA timezone name such as 'Asia/Kolkata'"
         )));
     }
     let hours = east_seconds / 3600;
     if !(MIN_DUCKDB_FIXED_OFFSET_HOURS..=MAX_DUCKDB_FIXED_OFFSET_HOURS).contains(&hours) {
-        return Err(EngineError::unsupported(format!(
+        return Err(unsupported_tz_err(format!(
             "fixed timezone offset {label:?} is outside DuckDB supported whole-hour range [-12:00, +14:00]"
         )));
     }
@@ -340,7 +350,7 @@ fn parse_hms_parts(sign: char, h_str: &str, m_str: &str, s_str: &str) -> Option<
 }
 
 fn invalid_tz_err(raw: &str) -> EngineError {
-    EngineError::config(format!("invalid value for parameter \"TimeZone\": {raw:?}"))
+    invalid_tz_config_err(format!("invalid value for parameter \"TimeZone\": {raw:?}"))
 }
 
 fn parse_iana_tz(trimmed: &str) -> Option<chrono_tz::Tz> {
@@ -358,8 +368,8 @@ fn parse_iana_tz(trimmed: &str) -> Option<chrono_tz::Tz> {
 pub fn parse_session_timezone(raw: &str) -> Result<SessionTimeZone> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(EngineError::config(
-            "invalid value for parameter \"TimeZone\": \"\"",
+        return Err(invalid_tz_config_err(
+            "invalid value for parameter \"TimeZone\": \"\"".into(),
         ));
     }
     if is_canonical_utc_alias(trimmed) {
@@ -450,7 +460,7 @@ pub fn parse_numeric_timezone_hours(raw: &str) -> Result<SessionTimeZone> {
     if hours_float.fract() == 0.0 {
         return fixed_hour_session_time_zone((hours_float as i32) * 3600, None);
     }
-    Err(EngineError::unsupported(format!(
+    Err(unsupported_tz_err(format!(
         "fractional fixed timezone offset {raw:?} is not supported by DuckDB ICU; use a whole-hour offset or IANA timezone name"
     )))
 }
@@ -487,7 +497,7 @@ pub fn parse_timezone_interval_literal(raw: &str) -> Result<SessionTimeZone> {
                     "time zone displacement out of range: {raw:?}"
                 )));
             }
-            return Err(EngineError::unsupported(format!(
+            return Err(unsupported_tz_err(format!(
                 "fixed sub-hour timezone interval {raw:?} is not supported by DuckDB ICU; use an IANA timezone name"
             )));
         }
@@ -568,7 +578,7 @@ pub fn parse_timezone_interval_literal(raw: &str) -> Result<SessionTimeZone> {
     }
     let rounded = total_seconds as i32;
     if (rounded as f64) != total_seconds || rounded == 0 {
-        return Err(EngineError::unsupported(format!(
+        return Err(unsupported_tz_err(format!(
             "fixed sub-hour timezone interval {raw:?} is not supported by DuckDB ICU; use an IANA timezone name"
         )));
     }

@@ -94,11 +94,11 @@ impl ExecutionPort for DuckdbRuntime {
             let result=(||->Result<()>{
                 if request.cancel.is_cancelled(){return Err(EngineError::new("57014","query canceled before start"));}
                 let cloning = Instant::now();
-                let (conn, pg_adapter_loaded, fetch_metrics_cache) = {
+                let (conn, pg_adapter_caps, fetch_metrics_cache) = {
                     let guard = root.lock().unwrap();
                     (
                         guard.clone_checked("query_submit")?,
-                        guard.pg_adapter_loaded,
+                        guard.pg_adapter_caps,
                         guard.fetch_metrics_cache.clone(),
                     )
                 };
@@ -113,7 +113,7 @@ impl ExecutionPort for DuckdbRuntime {
                 *interrupt.lock().unwrap()=Some(conn.interrupt_handle());
                 if request.cancel.is_cancelled(){return Err(EngineError::new("57014","query canceled before execution"));}
                 if request.metadata.is_some(){conn.execute_batch("SET lambda_syntax='ENABLE_SINGLE_ARROW'; BEGIN TRANSACTION").map_err(|e| observe_duckdb_error(e, &fatal_invalidated, "metadata_begin"))?;}
-                let result=run(&conn,&request,&config,&registry,WorkerOutput{sender:&tx,metadata:&mut metadata,completion:completion_tx},WorkerRuntime{metrics:&metrics,pg_adapter_loaded,fetch_metrics_cache:&fetch_metrics_cache});
+                let result=run(&conn,&request,&config,&registry,WorkerOutput{sender:&tx,metadata:&mut metadata,completion:completion_tx},WorkerRuntime{metrics:&metrics,pg_adapter_caps,fetch_metrics_cache:&fetch_metrics_cache});
                 if let Err(ref err) = result
                     && err.sqlstate == "XX000"
                     && let Err(probe) = conn.query_row("SELECT 1", [], |_| Ok(()))

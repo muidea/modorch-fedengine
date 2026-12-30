@@ -54,6 +54,27 @@ pub fn rewrite_with_temporal_and_case_context(
     mysql_tz_available: Option<bool>,
     remote_table_columns: &BTreeMap<String, Vec<String>>,
 ) -> Result<String> {
+    rewrite_with_temporal_case_and_tz_context(
+        sql,
+        sources,
+        definitions,
+        session_timezone,
+        mysql_tz_available,
+        remote_table_columns,
+        &BTreeMap::new(),
+    )
+}
+
+/// Timezone-, remote-column-casing-, and remote-timestamptz-aware pushdown rewriter.
+pub fn rewrite_with_temporal_case_and_tz_context(
+    sql: &str,
+    sources: &BTreeSet<DataSourceId>,
+    definitions: &[DataSourceDefinition],
+    session_timezone: &str,
+    mysql_tz_available: Option<bool>,
+    remote_table_columns: &BTreeMap<String, Vec<String>>,
+    remote_tz_columns: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<String> {
     let mut statements = Analyzer::parse(sql)?;
     if statements.len() != 1 {
         return Ok(sql.to_string());
@@ -124,12 +145,13 @@ pub fn rewrite_with_temporal_and_case_context(
         && sources.len() == 1
         && let Some(id) = sources.iter().next()
         && let Some(source) = definitions.iter().find(|d| &d.id == id)
-        && let Some(rewritten) = crate::temporal_pushdown::try_rewrite_with_cases(
+        && let Some(rewritten) = crate::temporal_pushdown::try_rewrite_with_cases_and_tz(
             query,
             source,
             session_timezone,
             mysql_tz_available,
             remote_table_columns,
+            remote_tz_columns,
         )?
     {
         return wrap_explain(rewritten, statements);
@@ -190,6 +212,26 @@ fn parse_table_factor(sql: &str) -> Result<TableFactor> {
     Ok(s.from.into_iter().next().unwrap().relation)
 }
 
+fn rewrite_greenplum_compound_refs(expr: &mut Expr, bindings: &[GreenplumBinding]) {
+    if bindings.is_empty() {
+        return;
+    }
+    if let Expr::CompoundIdentifier(parts) = expr
+        && parts.len() == 4
+    {
+        for b in bindings {
+            if parts[0].value.eq_ignore_ascii_case(&b.catalog)
+                && parts[1].value.eq_ignore_ascii_case(&b.schema)
+                && parts[2].value.eq_ignore_ascii_case(&b.table)
+            {
+                let col = parts.pop().unwrap();
+                *parts = vec![Ident::with_quote('"', &b.alias), col];
+                break;
+            }
+        }
+    }
+}
+
 fn rewrite_greenplum_cross_scans(
     query: &mut Query,
     definitions: &[DataSourceDefinition],
@@ -199,15 +241,68 @@ fn rewrite_greenplum_cross_scans(
             rewrite_greenplum_cross_scans(&mut cte.query, definitions)?;
         }
     }
-    match query.body.as_mut() {
-        SetExpr::Select(select) => rewrite_greenplum_select(select, definitions),
-        SetExpr::Query(inner) => rewrite_greenplum_cross_scans(inner, definitions),
+    let bindings = match query.body.as_mut() {
+        SetExpr::Select(select) => rewrite_greenplum_select(select, definitions)?,
+        SetExpr::Query(inner) => {
+            rewrite_greenplum_cross_scans(inner, definitions)?;
+            Vec::new()
+        }
         SetExpr::SetOperation { left, right, .. } => {
             rewrite_greenplum_set_expr(left, definitions)?;
-            rewrite_greenplum_set_expr(right, definitions)
+            rewrite_greenplum_set_expr(right, definitions)?;
+            Vec::new()
         }
-        _ => Ok(()),
+        _ => Vec::new(),
+    };
+    if let Some(order_by) = &mut query.order_by {
+        let mut err = None;
+        let _ = visit_expressions_mut(order_by, |expr| {
+            let sub_res = match expr {
+                Expr::Subquery(sub)
+                | Expr::Exists { subquery: sub, .. }
+                | Expr::InSubquery { subquery: sub, .. } => {
+                    rewrite_greenplum_cross_scans(sub, definitions)
+                }
+                _ => {
+                    rewrite_greenplum_compound_refs(expr, &bindings);
+                    Ok(())
+                }
+            };
+            if let Err(e) = sub_res {
+                err = Some(e);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
     }
+    if let Some(limit_clause) = &mut query.limit_clause {
+        let mut err = None;
+        let _ = visit_expressions_mut(limit_clause, |expr| {
+            let sub_res = match expr {
+                Expr::Subquery(sub)
+                | Expr::Exists { subquery: sub, .. }
+                | Expr::InSubquery { subquery: sub, .. } => {
+                    rewrite_greenplum_cross_scans(sub, definitions)
+                }
+                _ => {
+                    rewrite_greenplum_compound_refs(expr, &bindings);
+                    Ok(())
+                }
+            };
+            if let Err(e) = sub_res {
+                err = Some(e);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 fn rewrite_greenplum_set_expr(
@@ -215,7 +310,10 @@ fn rewrite_greenplum_set_expr(
     definitions: &[DataSourceDefinition],
 ) -> Result<()> {
     match set_expr {
-        SetExpr::Select(select) => rewrite_greenplum_select(select, definitions),
+        SetExpr::Select(select) => {
+            let _ = rewrite_greenplum_select(select, definitions)?;
+            Ok(())
+        }
         SetExpr::Query(inner) => rewrite_greenplum_cross_scans(inner, definitions),
         SetExpr::SetOperation { left, right, .. } => {
             rewrite_greenplum_set_expr(left, definitions)?;
@@ -232,38 +330,80 @@ struct GreenplumBinding {
     alias: String,
 }
 
+fn rewrite_greenplum_expr_subqueries(
+    expr: &mut Expr,
+    definitions: &[DataSourceDefinition],
+) -> Result<()> {
+    let mut err = None;
+    let _ = visit_expressions_mut(expr, |cur| {
+        let sub_res = match cur {
+            Expr::Subquery(sub)
+            | Expr::Exists { subquery: sub, .. }
+            | Expr::InSubquery { subquery: sub, .. } => {
+                rewrite_greenplum_cross_scans(sub, definitions)
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = sub_res {
+            err = Some(e);
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    if let Some(e) = err { Err(e) } else { Ok(()) }
+}
+
 fn rewrite_greenplum_select(
     select: &mut Select,
     definitions: &[DataSourceDefinition],
-) -> Result<()> {
+) -> Result<Vec<GreenplumBinding>> {
     let mut bindings = Vec::new();
     for item in &mut select.from {
         rewrite_greenplum_table_factor(&mut item.relation, definitions, &mut bindings)?;
         for join in &mut item.joins {
             rewrite_greenplum_table_factor(&mut join.relation, definitions, &mut bindings)?;
-        }
-    }
-    if bindings.is_empty() {
-        return Ok(());
-    }
-    let _ = visit_expressions_mut(select, |expr| {
-        if let Expr::CompoundIdentifier(parts) = expr
-            && parts.len() == 4
-        {
-            for b in &bindings {
-                if parts[0].value.eq_ignore_ascii_case(&b.catalog)
-                    && parts[1].value.eq_ignore_ascii_case(&b.schema)
-                    && parts[2].value.eq_ignore_ascii_case(&b.table)
-                {
-                    let col = parts.pop().unwrap();
-                    *parts = vec![Ident::with_quote('"', &b.alias), col];
-                    break;
+            match &mut join.join_operator {
+                JoinOperator::Join(c)
+                | JoinOperator::Inner(c)
+                | JoinOperator::Left(c)
+                | JoinOperator::LeftOuter(c)
+                | JoinOperator::Right(c)
+                | JoinOperator::RightOuter(c)
+                | JoinOperator::FullOuter(c)
+                | JoinOperator::LeftSemi(c)
+                | JoinOperator::RightSemi(c)
+                | JoinOperator::LeftAnti(c)
+                | JoinOperator::RightAnti(c) => {
+                    if let JoinConstraint::On(on_expr) = c {
+                        rewrite_greenplum_expr_subqueries(on_expr, definitions)?;
+                    }
                 }
+                _ => {}
             }
         }
+    }
+    for item in &mut select.projection {
+        match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                rewrite_greenplum_expr_subqueries(e, definitions)?;
+            }
+            _ => {}
+        }
+    }
+    if let Some(sel) = select.selection.as_mut() {
+        rewrite_greenplum_expr_subqueries(sel, definitions)?;
+    }
+    if let Some(having) = select.having.as_mut() {
+        rewrite_greenplum_expr_subqueries(having, definitions)?;
+    }
+    if bindings.is_empty() {
+        return Ok(bindings);
+    }
+    let _ = visit_expressions_mut(select, |expr| {
+        rewrite_greenplum_compound_refs(expr, &bindings);
         ControlFlow::<()>::Continue(())
     });
-    Ok(())
+    Ok(bindings)
 }
 
 fn rewrite_greenplum_table_factor(
@@ -379,7 +519,7 @@ fn try_single_source_pushdown(
     let Some(select) = first_select_mut(query.body.as_mut()) else {
         return Ok(None);
     };
-    let outer_projection = match unique_pushdown_projection(select) {
+    let outer_projection = match unique_pushdown_projection(select, query.order_by.as_ref()) {
         Some(proj) => proj,
         None => return Ok(None),
     };
@@ -434,16 +574,21 @@ fn collect_set_expr_info(
                 ControlFlow::Continue(())
             });
             let _ = visit_expressions(select.as_ref(), |expr| {
-                if let Expr::Subquery(sub) = expr {
-                    collect_single_source_info(
-                        sub,
-                        catalog,
-                        allow_set_op,
-                        local_ctes,
-                        table_count,
-                        star_present,
-                        eligible,
-                    );
+                match expr {
+                    Expr::Subquery(sub)
+                    | Expr::Exists { subquery: sub, .. }
+                    | Expr::InSubquery { subquery: sub, .. } => {
+                        collect_single_source_info(
+                            sub,
+                            catalog,
+                            allow_set_op,
+                            local_ctes,
+                            table_count,
+                            star_present,
+                            eligible,
+                        );
+                    }
+                    _ => {}
                 }
                 ControlFlow::<()>::Continue(())
             });
@@ -507,6 +652,48 @@ fn collect_single_source_info(
         star_present,
         eligible,
     );
+    if let Some(order_by) = &query.order_by {
+        let _ = visit_expressions(order_by, |expr| {
+            match expr {
+                Expr::Subquery(sub)
+                | Expr::Exists { subquery: sub, .. }
+                | Expr::InSubquery { subquery: sub, .. } => {
+                    collect_single_source_info(
+                        sub,
+                        catalog,
+                        allow_set_op,
+                        &mut local_ctes,
+                        table_count,
+                        star_present,
+                        eligible,
+                    );
+                }
+                _ => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    if let Some(limit_clause) = &query.limit_clause {
+        let _ = visit_expressions(limit_clause, |expr| {
+            match expr {
+                Expr::Subquery(sub)
+                | Expr::Exists { subquery: sub, .. }
+                | Expr::InSubquery { subquery: sub, .. } => {
+                    collect_single_source_info(
+                        sub,
+                        catalog,
+                        allow_set_op,
+                        &mut local_ctes,
+                        table_count,
+                        star_present,
+                        eligible,
+                    );
+                }
+                _ => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
 }
 
 fn mysql_family_remote_compatible(query: &Query) -> bool {
@@ -843,14 +1030,47 @@ fn factor_qualifier(factor: &TableFactor) -> Option<String> {
     None
 }
 
-fn unique_pushdown_projection(select: &mut Select) -> Option<String> {
-    if select.projection.iter().any(|p| {
+fn pg_expr_default_label(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Identifier(i) => Some(i.value.clone()),
+        Expr::CompoundIdentifier(parts) => parts.last().map(|i| i.value.clone()),
+        Expr::Function(f) => object_parts(&f.name)
+            .and_then(|mut p| p.pop())
+            .map(|s| s.to_ascii_lowercase()),
+        Expr::Case { .. } => Some("case".into()),
+        Expr::Cast { data_type, .. } => {
+            let s = data_type.to_string().to_ascii_lowercase();
+            let base = s.split('(').next().unwrap_or(&s).trim();
+            let base = base.strip_prefix("pg_catalog.").unwrap_or(base);
+            Some(base.to_string())
+        }
+        Expr::Nested(inner) => pg_expr_default_label(inner),
+        Expr::Value(_)
+        | Expr::UnaryOp { .. }
+        | Expr::BinaryOp { .. }
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::Between { .. }
+        | Expr::InList { .. }
+        | Expr::Like { .. }
+        | Expr::ILike { .. } => Some("?column?".into()),
+        _ => None,
+    }
+}
+
+fn unique_pushdown_projection(select: &mut Select, order_by: Option<&OrderBy>) -> Option<String> {
+    let has_star = select.projection.iter().any(|p| {
         matches!(
             p,
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
         )
-    }) {
-        return Some("*".into());
+    });
+    if has_star {
+        return if select.projection.len() > 1 {
+            None
+        } else {
+            Some("*".into())
+        };
     }
     let mut labels = Vec::with_capacity(select.projection.len());
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -858,10 +1078,7 @@ fn unique_pushdown_projection(select: &mut Select) -> Option<String> {
     for item in &select.projection {
         let label = match item {
             SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
-            SelectItem::UnnamedExpr(Expr::Identifier(i)) => Some(i.value.clone()),
-            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
-                parts.last().map(|i| i.value.clone())
-            }
+            SelectItem::UnnamedExpr(expr) => pg_expr_default_label(expr),
             _ => None,
         };
         if let Some(l) = label {
@@ -903,7 +1120,8 @@ fn unique_pushdown_projection(select: &mut Select) -> Option<String> {
         || select
             .having
             .as_ref()
-            .is_some_and(|e| has_ambiguous_ref(e, &duplicates));
+            .is_some_and(|e| has_ambiguous_ref(e, &duplicates))
+        || order_by.is_some_and(|o| has_ambiguous_ref(o, &duplicates));
     if alias_referenced {
         return None;
     }
@@ -1313,6 +1531,33 @@ mod tests {
         assert!(
             union_out.contains("mysql_query('my_src'") && union_out.contains("UNION ALL"),
             "{union_out}"
+        );
+
+        // SELECT *, col falls back locally instead of risking duplicate output labels.
+        let star_plus = "SELECT *, my_src.app.t.id FROM my_src.app.t";
+        assert_eq!(
+            rewrite_with_timezone(star_plus, &my, &defs, "UTC").unwrap(),
+            star_plus
+        );
+
+        // Duplicate unaliased expressions (SELECT 1, 2 -> ?column?, ?column?) get disambiguated.
+        let dup_lit = "SELECT 1, 2 FROM my_src.app.t";
+        let dup_out = rewrite_with_timezone(dup_lit, &my, &defs, "UTC").unwrap();
+        assert!(
+            dup_out.contains("__fed_output_0") && dup_out.contains("__fed_output_1"),
+            "{dup_out}"
+        );
+
+        // Greenplum cross-source rewriting covers subqueries in WHERE/HAVING/JOIN ON and ORDER BY 4-part refs.
+        let gp_cross_sources =
+            BTreeSet::from([DataSourceId("gp1".into()), DataSourceId("my1".into())]);
+        let gp_sub = "SELECT gp_src.public.t.id FROM gp_src.public.t JOIN my_src.app.t ON gp_src.public.t.id = my_src.app.t.id AND EXISTS (SELECT 1 FROM gp_src.public.t2) WHERE gp_src.public.t.id IN (SELECT id FROM gp_src.public.t3) ORDER BY gp_src.public.t.id";
+        let gp_sub_out = rewrite_with_timezone(gp_sub, &gp_cross_sources, &defs, "UTC").unwrap();
+        assert!(
+            gp_sub_out.contains("SELECT * FROM \"public\".\"t2\"")
+                && gp_sub_out.contains("SELECT * FROM \"public\".\"t3\"")
+                && gp_sub_out.contains("ORDER BY \"t\".id"),
+            "{gp_sub_out}"
         );
     }
 }

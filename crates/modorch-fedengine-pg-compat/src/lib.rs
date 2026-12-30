@@ -12,7 +12,10 @@ mod result_types;
 pub mod timezone;
 use bytes::{BufMut, BytesMut};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-pub use execution::{EXECUTION_SETTINGS, execution_sql, execution_sql_with_pg_adapter};
+pub use execution::{
+    EXECUTION_SETTINGS, PgAdapterFunctions, execution_sql, execution_sql_with_pg_adapter,
+    execution_sql_with_pg_adapter_caps,
+};
 use modorch_fedengine_contract::*;
 use modorch_fedengine_core::*;
 use pgwire::{
@@ -33,18 +36,43 @@ const PG_EPOCH_MICROS: i64 = 946_684_800_000_000;
 const PG_EPOCH_DAYS: i32 = 10957;
 pub fn protocol_diagnostic_for_sqlstate(sqlstate: &str) -> (&'static str, &'static str) {
     match sqlstate {
+        "28000" | "28P01" => ("AUTHENTICATION_FAILED", "authentication"),
         "42501" => ("PERMISSION_DENIED", "permission"),
+        "42701" | "42P03" | "42P05" | "42P07" => ("DUPLICATE_OBJECT", "duplicate_object"),
+        "42702" => ("AMBIGUOUS_COLUMN", "ambiguous_column"),
         "42P01" => ("UNDEFINED_TABLE", "undefined_object"),
-        "42704" => ("UNDEFINED_OBJECT", "undefined_object"),
-        "22023" => ("INVALID_PARAMETER_VALUE", "invalid_input"),
-        "0A000" => ("FEATURE_NOT_SUPPORTED", "unsupported"),
+        "42703" | "42704" | "3F000" => ("UNDEFINED_OBJECT", "undefined_object"),
+        "3D000" => ("INVALID_CATALOG_NAME", "undefined_object"),
+        "26000" => ("INVALID_SQL_STATEMENT_NAME", "protocol"),
+        "34000" => ("INVALID_CURSOR_NAME", "protocol"),
         "08P01" => ("PROTOCOL_VIOLATION", "protocol"),
-        "57014" => ("QUERY_CANCELED", "timeout"),
-        "58000" => ("SYSTEM_ERROR", "system"),
+        "08001" | "08006" => ("CONNECTION_FAILURE", "connection"),
+        "22P02" | "22P03" | "22001" | "22003" | "22007" | "22008" | "22011" | "22012" | "22021"
+        | "22023" => ("INVALID_PARAMETER_VALUE", "invalid_input"),
+        "23502" | "23503" | "23505" | "23514" => ("CONSTRAINT_VIOLATION", "constraint"),
+        "25006" => ("READ_ONLY_SQL_TRANSACTION", "read_only"),
+        "40P01" => ("DEADLOCK_DETECTED", "deadlock"),
+        "55P03" => ("LOCK_NOT_AVAILABLE", "lock_timeout"),
+        "42804" => ("DATATYPE_MISMATCH", "type_mismatch"),
+        "42883" => ("UNDEFINED_FUNCTION", "undefined_object"),
         "42601" => ("SYNTAX_ERROR", "syntax_error"),
         "42P18" => ("INDETERMINATE_DATATYPE", "type_resolution"),
-        "3D000" => ("INVALID_CATALOG_NAME", "undefined_object"),
+        "0A000" => ("FEATURE_NOT_SUPPORTED", "unsupported"),
+        "53200" | "53300" | "54000" => ("INSUFFICIENT_RESOURCES", "resource_limit"),
+        "57014" => ("QUERY_CANCELED", "timeout"),
+        "58000" => ("SYSTEM_ERROR", "system"),
         _ => ("INTERNAL_ERROR", "internal"),
+    }
+}
+
+pub fn format_error_detail(stage: &str, e: &EngineError) -> String {
+    let stage = if stage.is_empty() { "query" } else { stage };
+    match e.detail.as_deref() {
+        Some(d) if !d.is_empty() => d.to_string(),
+        _ => {
+            let (code, kind) = protocol_diagnostic_for_sqlstate(e.sqlstate);
+            format!("code={code}; stage={stage}; origin=fedengine; error_kind={kind}")
+        }
     }
 }
 
@@ -56,15 +84,16 @@ pub fn pg_error_at_stage(stage: &str, e: EngineError) -> PgWireError {
             e.message
         )
     } else {
-        e.message
+        e.message.clone()
     };
-    let detail = match e.detail {
-        Some(d) if !d.is_empty() => d,
-        _ => {
-            let (code, kind) = protocol_diagnostic_for_sqlstate(e.sqlstate);
-            format!("code={code}; stage={stage}; origin=fedengine; error_kind={kind}")
-        }
-    };
+    let detail = format_error_detail(stage, &e);
+    tracing::warn!(
+        sqlstate = e.sqlstate,
+        stage = stage,
+        error_detail = %detail,
+        message = %message,
+        "pgwire error response"
+    );
     let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate.into(), message);
     info.detail = Some(detail);
     PgWireError::UserError(Box::new(info))

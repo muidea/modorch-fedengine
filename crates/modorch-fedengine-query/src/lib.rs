@@ -666,6 +666,10 @@ impl QueryHandler {
             query_parameters(r, &r.sql, &generations, &Default::default())?;
         let mut probed_case_columns: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
+        let mut probed_tz_columns: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeSet<String>,
+        > = std::collections::BTreeMap::new();
         if prepare && analysis.kind == Kind::Query && wire_types.iter().any(Option::is_none) {
             let mut table_columns: std::collections::BTreeMap<String, Vec<(String, PgType)>> =
                 std::collections::BTreeMap::new();
@@ -718,19 +722,26 @@ impl QueryHandler {
                         .await;
                     match probe_reply {
                         Ok(RuntimeReply::Prepared(desc)) => {
+                            let rel_key = format!(
+                                "{}.{}",
+                                obj.schema.to_ascii_lowercase(),
+                                obj.name.to_ascii_lowercase()
+                            );
+                            let tz_cols = desc
+                                .columns
+                                .iter()
+                                .filter(|c| c.data_type == PgType::Timestamptz)
+                                .map(|c| c.name.clone())
+                                .collect::<std::collections::BTreeSet<_>>();
+                            if !tz_cols.is_empty() {
+                                probed_tz_columns.insert(rel_key.clone(), tz_cols);
+                            }
                             let names = desc
                                 .columns
                                 .iter()
                                 .map(|c| c.name.clone())
                                 .collect::<Vec<_>>();
-                            probed_case_columns.insert(
-                                format!(
-                                    "{}.{}",
-                                    obj.schema.to_ascii_lowercase(),
-                                    obj.name.to_ascii_lowercase()
-                                ),
-                                names,
-                            );
+                            probed_case_columns.insert(rel_key, names);
                             let cols = desc
                                 .columns
                                 .into_iter()
@@ -830,7 +841,7 @@ impl QueryHandler {
             } else {
                 None
             };
-            let remote_case_columns = if analysis.sources.len() == 1
+            let (remote_case_columns, remote_tz_columns) = if analysis.sources.len() == 1
                 && let Some(id) = analysis.sources.iter().next()
                 && let Some(source) = definitions.iter().find(|d| &d.id == id)
                 && matches!(
@@ -839,14 +850,16 @@ impl QueryHandler {
                         | DataSourceKind::Dameng
                         | DataSourceKind::Db2
                         | DataSourceKind::Hana
+                        | DataSourceKind::Sqlserver
                 )
                 && !analysis.objects.is_empty()
                 && modorch_fedengine_ddl::needs_temporal_case_probe(&analysis.sql)
             {
                 if !probed_case_columns.is_empty() {
-                    probed_case_columns
+                    (probed_case_columns, probed_tz_columns)
                 } else {
                     let mut case_map = std::collections::BTreeMap::new();
+                    let mut tz_map = std::collections::BTreeMap::new();
                     let schema_runtime = self.runtime.acquire().map_err(message_error)?;
                     for obj in analysis.objects.iter().take(32) {
                         if r.cancel.is_cancelled() {
@@ -895,12 +908,22 @@ impl QueryHandler {
                             .await;
                         match probe_reply {
                             Ok(RuntimeReply::Prepared(desc)) => {
+                                let rel_key = format!(
+                                    "{}.{}",
+                                    obj.schema.to_ascii_lowercase(),
+                                    obj.name.to_ascii_lowercase()
+                                );
+                                let tz_cols = desc
+                                    .columns
+                                    .iter()
+                                    .filter(|c| c.data_type == PgType::Timestamptz)
+                                    .map(|c| c.name.clone())
+                                    .collect::<std::collections::BTreeSet<_>>();
+                                if !tz_cols.is_empty() {
+                                    tz_map.insert(rel_key.clone(), tz_cols);
+                                }
                                 case_map.insert(
-                                    format!(
-                                        "{}.{}",
-                                        obj.schema.to_ascii_lowercase(),
-                                        obj.name.to_ascii_lowercase()
-                                    ),
+                                    rel_key,
                                     desc.columns.into_iter().map(|c| c.name).collect(),
                                 );
                             }
@@ -915,18 +938,22 @@ impl QueryHandler {
                             _ => {}
                         }
                     }
-                    case_map
+                    (case_map, tz_map)
                 }
             } else {
-                std::collections::BTreeMap::new()
+                (
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                )
             };
-            modorch_fedengine_ddl::rewrite_pushdown_with_temporal_and_case_context(
+            modorch_fedengine_ddl::rewrite_pushdown_with_temporal_case_and_tz_context(
                 &analysis.sql,
                 &analysis.sources,
                 &definitions,
                 &session_tz.duckdb_zone,
                 mysql_tz_available,
                 &remote_case_columns,
+                &remote_tz_columns,
             )?
         } else {
             analysis.sql
@@ -1062,7 +1089,10 @@ fn hint_type(t: &str) -> Option<PgType> {
             "POINT" => 1017,
             "REAL" | "FLOAT4" => 1021,
             "DOUBLE" | "DOUBLE PRECISION" | "FLOAT8" => 1022,
-            "TEXT" | "VARCHAR" | "CHARACTER VARYING" | "CHAR" | "BPCHAR" | "NAME" => 1009,
+            "TEXT" | "NAME" => 1009,
+            "VARCHAR" | "CHARACTER VARYING" => 1015,
+            "CHAR" | "BPCHAR" => 1014,
+            "BIT" | "BIT VARYING" | "VARBIT" => 1561,
             "DATE" => 1182,
             "TIME" | "TIME WITHOUT TIME ZONE" => 1183,
             "TIMETZ" | "TIME WITH TIME ZONE" => 1270,

@@ -4,7 +4,7 @@ use modorch::prelude::async_trait;
 use modorch_fedengine_contract::*;
 use modorch_fedengine_core::EngineError;
 use modorch_fedengine_pg_compat::{
-    decode_parameter_in_timezone, encode_row_in_timezone, fields, pg_error,
+    decode_parameter_in_timezone, encode_row_in_timezone, fields, pg_error, pg_error_at_stage,
 };
 use pgwire::{
     api::{
@@ -185,7 +185,7 @@ impl ExtendedQueryHandler for Backend {
                         }
                     }
                     decode_parameter_in_timezone(portal.parameters[i].as_deref(), *t, binary, &tz)
-                        .map_err(pg_error)?;
+                        .map_err(|e| pg_error_at_stage("bind", e))?;
                 }
                 if !names.is_empty() {
                     let d = &portal.statement.statement;
@@ -242,7 +242,15 @@ impl ExtendedQueryHandler for Backend {
                 }
                 client.portal_store().put_empty_portal(&name);
             }
-            None => return Err(PgWireError::StatementNotFound(statement.into())),
+            None => {
+                return Err(pg_error_at_stage(
+                    "bind",
+                    EngineError::new(
+                        "26000",
+                        format!("prepared statement {statement:?} does not exist"),
+                    ),
+                ));
+            }
         }
         self.cursors.lock().await.remove(&name);
         self.names.lock().unwrap().portals.insert(name);
@@ -280,7 +288,12 @@ impl ExtendedQueryHandler for Backend {
                     .await?;
                 return Ok(());
             }
-            None => return Err(pg_error(EngineError::new("34000", "portal does not exist"))),
+            None => {
+                return Err(pg_error_at_stage(
+                    "execute",
+                    EngineError::new("34000", "portal does not exist"),
+                ));
+            }
         };
         self.check_prepared(client, &portal.statement.statement)
             .await?;
@@ -305,7 +318,7 @@ impl ExtendedQueryHandler for Backend {
                         portal.parameter_format.is_binary(i),
                         &tz,
                     )
-                    .map_err(pg_error)
+                    .map_err(|e| pg_error_at_stage("bind", e))
                 })
                 .collect::<PgWireResult<Vec<_>>>()?;
             cursor = Some(
@@ -354,7 +367,7 @@ impl ExtendedQueryHandler for Backend {
                             &portal.result_column_format,
                             &cursor.timezone,
                         )
-                        .map_err(pg_error)?,
+                        .map_err(|e| pg_error_at_stage("result_decode", e))?,
                     ),
                     self.config.pgwire.output_timeout_ms,
                 )
@@ -404,9 +417,17 @@ impl ExtendedQueryHandler for Backend {
         self._on_describe(client, message)
             .await
             .map_err(|error| match error {
-                PgWireError::PortalNotFound(_) => {
-                    pg_error(EngineError::new("34000", "portal does not exist"))
-                }
+                PgWireError::PortalNotFound(_) => pg_error_at_stage(
+                    "describe",
+                    EngineError::new("34000", "portal does not exist"),
+                ),
+                PgWireError::StatementNotFound(name) => pg_error_at_stage(
+                    "describe",
+                    EngineError::new(
+                        "26000",
+                        format!("prepared statement {name:?} does not exist"),
+                    ),
+                ),
                 error => error,
             })
     }

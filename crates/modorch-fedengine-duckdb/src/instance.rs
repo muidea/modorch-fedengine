@@ -22,7 +22,7 @@ pub(super) struct DuckdbInstance {
 // Every storage/runtime root Arc retains this pair, including retained work.
 pub(super) struct RootConnection {
     connection: Connection,
-    pub(super) pg_adapter_loaded: bool,
+    pub(super) pg_adapter_caps: modorch_fedengine_pg_compat::PgAdapterFunctions,
     pub(super) fatal_invalidated: Arc<AtomicBool>,
     pub(super) fetch_metrics_cache: crate::worker::FetchMetricsCache,
     _claim: Option<crate::file_claim::FileClaim>,
@@ -70,15 +70,16 @@ impl Lifecycle for InstanceInitiator {
         let connection = ctx
             .tasks
             .spawn_blocking_io(move |_| {
-                let mut pg_adapter_loaded = false;
+                let mut pg_adapter_caps =
+                    modorch_fedengine_pg_compat::PgAdapterFunctions::default();
                 let (conn, claim) = crate::file_claim::open(&config.duckdb.database_path, || {
-                    let (conn, loaded) = initialize_local_inner(&config, true)?;
-                    pg_adapter_loaded = loaded;
+                    let (conn, caps) = initialize_local_inner(&config, true)?;
+                    pg_adapter_caps = caps;
                     Ok(conn)
                 })?;
                 let conn = RootConnection {
                     connection: conn,
-                    pg_adapter_loaded,
+                    pg_adapter_caps,
                     fatal_invalidated: root_fatal,
                     fetch_metrics_cache: Arc::new(Mutex::new(None)),
                     _claim: claim,
@@ -137,7 +138,7 @@ pub(super) fn initialize_local_isolated(config: &Config) -> FrameworkResult<Conn
 fn initialize_local_inner(
     config: &Config,
     load_pg_adapter: bool,
-) -> FrameworkResult<(Connection, bool)> {
+) -> FrameworkResult<(Connection, modorch_fedengine_pg_compat::PgAdapterFunctions)> {
     let d = &config.duckdb;
     if d.database_path != ":memory:"
         && let Some(parent) = std::path::Path::new(&d.database_path)
@@ -200,7 +201,7 @@ fn initialize_local_inner(
     crate::functions::register(&conn)
         .map_err(engine_error)
         .map_err(fw)?;
-    let mut pg_adapter_loaded = false;
+    let mut pg_adapter_caps = modorch_fedengine_pg_compat::PgAdapterFunctions::default();
     if load_pg_adapter
         && !modorch_fedengine_core::plugins::extension_directories(&config.duckdb).is_empty()
     {
@@ -209,9 +210,22 @@ fn initialize_local_inner(
         conn.execute_batch(&format!("LOAD {}", quote_literal(&path.to_string_lossy())))
             .map_err(engine_error)
             .map_err(fw)?;
-        pg_adapter_loaded = true;
+        let probe = |name: &str| -> bool {
+            conn.query_row(
+                "SELECT count(*) > 0 FROM duckdb_functions() WHERE function_name = ?",
+                [name],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        };
+        pg_adapter_caps = modorch_fedengine_pg_compat::PgAdapterFunctions {
+            core: true,
+            pg_mul: probe("pg_mul"),
+            pg_to_date: probe("pg_to_date"),
+            pg_to_timestamp: probe("pg_to_timestamp"),
+        };
     }
-    Ok((conn, pg_adapter_loaded))
+    Ok((conn, pg_adapter_caps))
 }
 
 #[cfg(test)]
@@ -308,6 +322,9 @@ mod tests {
             "mysql_ddl_capabilities",
             "mysql_guarded_ddl",
             "pg_div",
+            "pg_mul",
+            "pg_to_date",
+            "pg_to_timestamp",
             "pg_round",
             "pg_compat_typeof",
             "pg_sum",
@@ -374,6 +391,14 @@ mod tests {
             octet_len, 6,
             "pg_adapter octet_length(VARCHAR) should return UTF-8 byte length"
         );
+        let mul_val: String = conn
+            .query_row(
+                "SELECT CAST(pg_mul(CAST('12345678901234567890.123456' AS DECIMAL(26,6)), CAST('2.000000' AS DECIMAL(10,6))) AS VARCHAR)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mul_val, "24691357802469135780.246912000000");
     }
 
     #[test]

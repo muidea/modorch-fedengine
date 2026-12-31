@@ -12,15 +12,44 @@ function activeNamespace() {
 function supportsManagedCredentials() {
   return isIntegratedMode() && Boolean(activeNamespace());
 }
+function canReadSources() {
+  return window.__MDH_AUTH_ME?.capabilities?.sourcesRead === undefined
+    ? true
+    : Boolean(window.__MDH_AUTH_ME.capabilities.sourcesRead);
+}
+function canReadDatabases() {
+  return window.__MDH_AUTH_ME?.capabilities?.databasesRead === undefined
+    ? true
+    : Boolean(window.__MDH_AUTH_ME.capabilities.databasesRead);
+}
 function canWriteSources() {
   return window.__MDH_AUTH_ME?.capabilities?.sourcesWrite === undefined
     ? true
     : Boolean(window.__MDH_AUTH_ME.capabilities.sourcesWrite);
 }
+function canWriteDatabases() {
+  return window.__MDH_AUTH_ME?.capabilities?.databasesWrite === undefined
+    ? canWriteSources()
+    : Boolean(window.__MDH_AUTH_ME.capabilities.databasesWrite);
+}
+function canReadOperations() {
+  return window.__MDH_AUTH_ME?.capabilities?.operationsRead === undefined
+    ? (canReadSources() || canReadDatabases())
+    : Boolean(window.__MDH_AUTH_ME.capabilities.operationsRead);
+}
 function canQuerySql() {
   return window.__MDH_AUTH_ME?.capabilities?.sqlQuery === undefined
     ? true
     : Boolean(window.__MDH_AUTH_ME.capabilities.sqlQuery);
+}
+function canWriteKind(kind) {
+  return kind === 'databases' ? canWriteDatabases() : canWriteSources();
+}
+function canAccessFedPage(page) {
+  if (page === 'sources') return canReadSources();
+  if (page === 'databases' || page === 'browser') return canReadDatabases();
+  if (page === 'operations') return canReadOperations();
+  return true;
 }
 function resolveApiPath(path) {
   const clean = String(path).replace(/^\/+/u, '');
@@ -105,10 +134,11 @@ function guard(fn) {
   };
 }
 function button(text, callback, cls = '', writing = false, disabled = false) {
+  const writeKind = writing ? (writing === true ? 'sources' : writing) : null;
   return el('button', {
     type: 'button', class: cls, onclick: guard(callback),
-    'data-write': writing ? 'true' : null,
-    disabled: disabled || (writing && (!canWriteSources() || state.writing || Boolean(state.pending))),
+    'data-write': writeKind,
+    disabled: disabled || (writeKind !== null && (!canWriteKind(writeKind) || state.writing || Boolean(state.pending))),
   }, text);
 }
 function badge(status) {
@@ -165,9 +195,9 @@ function rememberOperation(id) {
   saveSession('fedengine.operations', state.operationIds);
 }
 function syncWriteButtons() {
-  const locked = !canWriteSources();
-  document.querySelectorAll('[data-write="true"]').forEach(node => {
-    node.disabled = locked || state.writing || Boolean(state.pending) || node.dataset.unavailable === 'true';
+  document.querySelectorAll('[data-write]').forEach(node => {
+    const kind = node.dataset.write === 'databases' ? 'databases' : 'sources';
+    node.disabled = !canWriteKind(kind) || state.writing || Boolean(state.pending) || node.dataset.unavailable === 'true';
   });
 }
 function renderPending() {
@@ -178,8 +208,12 @@ function renderPending() {
     el('div', {}, '请求可能已被服务受理。请使用原请求重试以找回结果；等待排空的操作需先结束相关查询或关闭 Portal。'),
     el('div', { class: 'actions' }, button('使用原幂等键重试', () => sendWrite(state.pending), 'small', false, state.writing)));
 }
-async function write(method, path, body, label, keepOpen = false) {
-  if (!canWriteSources()) throw new Error('当前账号缺少数据源写入权限（sources.write）。');
+async function write(method, path, body, label, keepOpen = false, writeKind = 'sources') {
+  if (!canWriteKind(writeKind)) {
+    throw new Error(writeKind === 'databases'
+      ? '当前账号缺少数据库写入权限。'
+      : '当前账号缺少数据源写入权限（sources.write）。');
+  }
   if (state.writing || state.pending) throw new Error('请先确认上一项请求的结果。');
   const bytes = crypto.getRandomValues(new Uint32Array(4));
   const key = `web-${Array.from(bytes, value => value.toString(16)).join('-')}`;
@@ -232,7 +266,7 @@ function resetForNamespaceChange(nextNs) {
   if ($('#dialog').open) $('#dialog').close();
   browser.reset();
   navigator.clear();
-  if (state.page === 'browser') state.page = 'databases';
+  if (state.page === 'browser' && canReadDatabases()) state.page = 'databases';
   renderPending();
 }
 
@@ -241,43 +275,53 @@ async function reload() {
   if (isIntegratedMode() && activeNamespace() !== loadedNamespace) {
     resetForNamespaceChange(activeNamespace());
   }
+  const readSources = canReadSources();
+  const readDatabases = canReadDatabases();
+  const readOperations = canReadOperations();
+  if (!readSources && !readDatabases) return;
   state.loading = true;
   try {
-    const [sources, databases] = await Promise.all([get('sources'), get('virtual-databases')]);
+    const [sources, databases] = await Promise.all([
+      readSources ? get('sources') : Promise.resolve([]),
+      readDatabases ? get('virtual-databases') : Promise.resolve([]),
+    ]);
     state.sources = sources; state.databases = databases;
-    const currentIds = sources.map(source => source.current_operation).filter(Boolean);
-    for (const id of currentIds) if (!state.operations.has(id)) rememberOperation(id);
-    const operationIds = [...new Set([...state.operationIds, ...currentIds])];
-    const retained = new Set(operationIds);
-    for (const id of state.operations.keys()) if (!retained.has(id)) state.operations.delete(id);
-    const results = await Promise.allSettled(operationIds.map(async id => {
-      const previous = state.operations.get(id);
-      if (previous && terminal.has(previous.status)) return previous;
-      return get(`operations/${encodeURIComponent(id)}`);
-    }));
-    results.forEach((result, index) => {
-      if (result.status !== 'fulfilled') return;
-      const operation = result.value;
-      const previous = state.operations.get(operationIds[index]);
-      if (previous && !terminal.has(previous.status) && terminal.has(operation.status)) {
-        toast(`${actionLabels[operation.action.action] ?? operation.action.action}：${labels[operation.status]}${operation.error ? ` · ${operation.error}` : ''}`, operation.status !== 'Succeeded');
-      }
-      state.operations.set(operation.id, operation);
-    });
+    if (readOperations) {
+      const currentIds = sources.map(source => source.current_operation).filter(Boolean);
+      for (const id of currentIds) if (!state.operations.has(id)) rememberOperation(id);
+      const operationIds = [...new Set([...state.operationIds, ...currentIds])];
+      const retained = new Set(operationIds);
+      for (const id of state.operations.keys()) if (!retained.has(id)) state.operations.delete(id);
+      const results = await Promise.allSettled(operationIds.map(async id => {
+        const previous = state.operations.get(id);
+        if (previous && terminal.has(previous.status)) return previous;
+        return get(`operations/${encodeURIComponent(id)}`);
+      }));
+      results.forEach((result, index) => {
+        if (result.status !== 'fulfilled') return;
+        const operation = result.value;
+        const previous = state.operations.get(operationIds[index]);
+        if (previous && !terminal.has(previous.status) && terminal.has(operation.status)) {
+          toast(`${actionLabels[operation.action.action] ?? operation.action.action}：${labels[operation.status]}${operation.error ? ` · ${operation.error}` : ''}`, operation.status !== 'Succeeded');
+        }
+        state.operations.set(operation.id, operation);
+      });
+    }
     $('#connection').textContent = '● 管理服务已连接'; $('#connection').className = '';
     const sourceSignature = JSON.stringify(sources), databaseSignature = JSON.stringify(databases);
     const sourcesChanged = state.sourceSignature !== sourceSignature;
     const databasesChanged = state.databaseSignature !== databaseSignature;
-    if (databasesChanged || !state.initialized) navigator.update(databases);
+    if (readDatabases && (databasesChanged || !state.initialized)) navigator.update(databases);
     state.sourceSignature = sourceSignature; state.databaseSignature = databaseSignature;
-    $('#source-count').textContent = state.sources.length;
+    const sourceCountNode = $('#source-count');
+    if (sourceCountNode) sourceCountNode.textContent = state.sources.length;
     if (fedPages.has(state.page)) renderStats();
     if (!state.initialized) { state.initialized = true; if (fedPages.has(state.page)) renderPage(); }
     else if (state.page === 'sources') {
       if (state.selected && (sourcesChanged || sources.some(source => source.id === state.selected && source.current_operation))) renderSourceOverview();
       else if (!state.selected && sourcesChanged) renderSourceRows();
     } else if (state.page === 'databases' && (databasesChanged || sourcesChanged)) renderDatabaseRows();
-    if (state.page === 'operations') await loadOperations();
+    if (state.page === 'operations' && readOperations) await loadOperations();
   } catch (error) {
     $('#connection').textContent = '● 管理服务暂不可用'; $('#connection').className = 'offline';
     if (!state.initialized && fedPages.has(state.page)) replace($('#content'), empty('无法连接管理服务', '请检查服务状态，然后点击刷新重试。'));
@@ -286,17 +330,24 @@ async function reload() {
 }
 function renderStats() {
   $('#stats').hidden = state.page === 'browser';
-  $('#source-count').textContent = state.sources.length;
+  const sourceCountNode = $('#source-count');
+  if (sourceCountNode) sourceCountNode.textContent = state.sources.length;
   const active = state.sources.filter(source => source.status === 'Active').length;
   const pending = new Set(state.sources.map(source => source.current_operation).filter(Boolean));
   for (const operation of state.operations.values()) if (!terminal.has(operation.status)) pending.add(operation.id);
   const errors = state.sources.filter(source => ['Degraded', 'MetadataStale'].includes(source.status)).length;
-  replace($('#stats'), ...[
-    ['数据源总数', state.sources.length, '', '▤'],
-    ['运行中', active, '', '↗'],
-    ['数据库', state.databases.length, '', '▦'],
-    ['进行中操作', pending.size, errors ? `${errors} 个源需要关注` : '', '◷'],
-  ].map(([label, value, description, icon]) => el('div', { class: 'stat' },
+  const cards = [];
+  if (canReadSources()) {
+    cards.push(['数据源总数', state.sources.length, '', '▤']);
+    cards.push(['运行中', active, '', '↗']);
+  }
+  if (canReadDatabases()) {
+    cards.push(['数据库', state.databases.length, '', '▦']);
+  }
+  if (canReadOperations()) {
+    cards.push(['进行中操作', pending.size, errors ? `${errors} 个源需要关注` : '', '◷']);
+  }
+  replace($('#stats'), ...cards.map(([label, value, description, icon]) => el('div', { class: 'stat' },
     el('span', { class: 'stat-label' }, label), el('span', { class: 'stat-icon' }, icon),
     el('strong', { class: 'stat-value' }, value), description ? el('small', {}, description) : null)));
 }
@@ -325,6 +376,10 @@ function browserRefresh(ids) {
   }, '提交刷新');
 }
 function navigate(page, selected = null, workspaceTab) {
+  if (fedPages.has(page) && !canAccessFedPage(page)) {
+    toast('当前账号无权访问该页面。', true);
+    return;
+  }
   if (state.page === 'browser') browser.leave();
   state.page = page; state.selected = selected;
   if (!fedPages.has(page)) {
@@ -341,6 +396,19 @@ function navigate(page, selected = null, workspaceTab) {
 }
 function renderPage(workspaceTab) {
   if (!fedPages.has(state.page)) return;
+  if (!canAccessFedPage(state.page)) {
+    const layout = document.querySelector('.workspace-body');
+    layout.classList.remove('database-workspace', 'directory-open');
+    $('#database-navigation').hidden = true;
+    $('#toggle-database-tree').hidden = true;
+    $('#toggle-database-tree').setAttribute('aria-expanded', 'false');
+    $('#stats').hidden = true;
+    $('#page-title').textContent = '访问受限';
+    $('#breadcrumb').textContent = '访问受限';
+    replace($('#page-actions'));
+    replace($('#content'), empty('当前账号无权访问此页面', '请联系管理员核对空间访问权限配置。'));
+    return;
+  }
   const workspace = state.page === 'browser';
   const layout = document.querySelector('.workspace-body');
   layout.classList.toggle('database-workspace', workspace);
@@ -368,7 +436,7 @@ function renderPage(workspaceTab) {
   });
   const actions = [button('↻ 刷新状态', reload)];
   if (state.page === 'sources') actions.push(button('＋ 登记数据源', registerForm, 'primary', true));
-  if (state.page === 'databases') actions.push(button('＋ 创建数据库', () => databaseForm(), 'primary', true));
+  if (state.page === 'databases') actions.push(button('＋ 创建数据库', () => databaseForm(), 'primary', 'databases'));
   replace($('#page-actions'), ...actions);
   if (state.page === 'sources') { if (state.selected) renderSource(); else renderSources(); }
   else if (state.page === 'databases') renderDatabases(); else renderOperations();
@@ -514,12 +582,13 @@ async function loadCatalog() {
 }
 
 let dialogSubmit = null;
-function openDialog(title, body, submit = null, submitLabel = '提交') {
+let dialogWriteKind = 'sources';
+function openDialog(title, body, submit = null, submitLabel = '提交', writeKind = 'sources') {
   $('#dialog-title').textContent = title; replace($('#dialog-body'), body);
   $('#dialog-error').hidden = true;
   $('#submit-dialog').textContent = submitLabel; $('#submit-dialog').hidden = !submit;
-  $('#submit-dialog').dataset.write = 'true';
-  dialogSubmit = submit; syncWriteButtons();
+  $('#submit-dialog').dataset.write = writeKind;
+  dialogSubmit = submit; dialogWriteKind = writeKind; syncWriteButtons();
   if (!$('#dialog').open) $('#dialog').showModal();
   $('#dialog-body').scrollTop = 0;
 }
@@ -660,7 +729,7 @@ function confirmSource(source, action) {
 
 function renderDatabases() {
   replace($('#content'),
-    !canWriteSources() ? el('div', { class: 'notice' }, '当前账号为只读权限（缺少 sources.write），写操作已锁定。') : null,
+    !canWriteDatabases() ? el('div', { class: 'notice' }, '当前账号为只读权限（缺少数据库写入权限），写操作已锁定。') : null,
     el('section', { class: 'panel' }, el('div', { class: 'panel-heading' },
       el('h3', {}, '数据库列表'), listSearch('databases', '搜索数据库', renderDatabaseRows))), el('div', { id: 'database-rows' }));
   renderDatabaseRows();
@@ -682,7 +751,7 @@ function renderDatabaseRows() {
           config.schemas.length ? [...new Set(config.schemas.map(mapping => mapping.name))].map(name => el('div', { class: 'mapping' }, el('strong', {}, name), el('span', {}, '→'),
             el('div', {}, config.schemas.filter(mapping => mapping.name === name).map(mapping => el('div', {}, sourceLabel(state.sources.find(source => source.id === mapping.source)) ?? mapping.source,
               el('span', { class: 'subtext' }, mapping.remote_schema)))), el('span', { class: 'badge' }, '只读'))) : el('p', { class: 'small-note' }, '尚无外部 Schema 映射'),
-          database.managed ? null : el('div', { class: 'actions form-section' }, button('编辑定义与映射', () => databaseForm(database), '', true), button('删除', () => deleteDatabase(database), 'danger', true))));
+          database.managed ? null : el('div', { class: 'actions form-section' }, button('编辑定义与映射', () => databaseForm(database), '', 'databases'), button('删除', () => deleteDatabase(database), 'danger', 'databases'))));
     })) : empty(state.databases.length ? '没有匹配的数据库' : '尚未创建数据库'), listPager('databases', databases.length, renderDatabaseRows));
 }
 function databaseForm(database = null) {
@@ -721,14 +790,14 @@ function databaseForm(database = null) {
       }
       return write(database ? 'PUT' : 'POST', `virtual-databases${database ? `/${encodeURIComponent(config.name)}` : ''}`,
         database ? { target: { oid: database.oid, expected_revision: database.revision }, definition } : definition,
-        database ? '更新数据库' : '创建数据库');
-    }, '保存数据库');
+        database ? '更新数据库' : '创建数据库', false, 'databases');
+    }, '保存数据库', 'databases');
 }
 function deleteDatabase(database) {
   openDialog(`删除数据库 · ${database.config.name}`, el('div', { class: 'notice warning' },
     '删除后现有连接的后续查询将失败，需要重新选择数据库连接。此操作不删除来源数据。'),
     () => write('DELETE', `virtual-databases/${encodeURIComponent(database.config.name)}`,
-      { target: { oid: database.oid, expected_revision: database.revision } }, '删除数据库'), '确认删除数据库');
+      { target: { oid: database.oid, expected_revision: database.revision } }, '删除数据库', false, 'databases'), '确认删除数据库', 'databases');
 }
 let operationEpoch = 0;
 let operationTimer;
@@ -772,7 +841,7 @@ document.querySelectorAll('[data-page]').forEach(node => node.addEventListener('
 $('#close-dialog').addEventListener('click', () => $('#dialog').close());
 $('#cancel-dialog').addEventListener('click', () => $('#dialog').close());
 $('#editor').addEventListener('submit', async event => {
-  event.preventDefault(); if (!dialogSubmit || !canWriteSources() || state.writing || state.pending) return;
+  event.preventDefault(); if (!dialogSubmit || !canWriteKind(dialogWriteKind) || state.writing || state.pending) return;
   $('#dialog-error').hidden = true;
   try { await dialogSubmit(); } catch (error) {
     $('#dialog-error').textContent = error.message; $('#dialog-error').hidden = false;
@@ -780,6 +849,6 @@ $('#editor').addEventListener('submit', async event => {
 });
 window.__MDH_FEDENGINE = { navigate, reload };
 if (fedPages.has(state.page)) renderPage();
-guard(reload)();
-setInterval(() => { if (!document.hidden) reload().catch(() => {}); }, 2500);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) reload().catch(() => {}); });
+if (canReadSources() || canReadDatabases()) guard(reload)();
+setInterval(() => { if (!document.hidden && (canReadSources() || canReadDatabases())) reload().catch(() => {}); }, 2500);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && (canReadSources() || canReadDatabases())) reload().catch(() => {}); });
